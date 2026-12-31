@@ -201,8 +201,27 @@ bloodfw remove-login codex github.com repo:OWNER/PROJECT
 
 - Use `'repo:OWNER/*'` for all repositories under an owner.
 - Credentials stay outside the box in `bloodfw-login.service`; the agent only sees a loopback bridge on port `18081`.
-- Accepts Git discovery, fetch, and push only (128 MiB request/response cap); refuses redirects, ambiguous paths, and unapproved repos.
+- Accepts Git discovery, fetch, push and confirmed release creation (128 MiB request/response cap); refuses redirects, ambiguous paths, and unapproved repos.
 - Logs every request (time, app, host, repo, method, decision) to `~/.local/state/bloodfw/logins.log`.
+
+### Publish a GitHub release
+
+Install `zenity` on the desktop and sign in to GitHub with `gh` there. The account needs release creation rights. Grant the agent access to the repository in **GitHub** and allow HTTPS to `api.github.com` through the gate. Restart the user login service after upgrading (`systemctl --user restart bloodfw-login.service`).
+
+From the boxed repository, substitute your owner, project and **already pushed** version tag. Check the expected commit before requesting publication.
+
+```sh
+tag=v1.2.3
+sha=$(git rev-parse --verify "$tag^{commit}") &&
+curl --noproxy '*' --fail-with-body --data '' \
+  "http://127.0.0.1:18081/github.com/OWNER/PROJECT/releases/$tag/$sha"
+```
+
+Blood Box asks on the desktop each time. Check the agent, repository, tag and full commit, then choose **Publish** or **Cancel**. Without a desktop or confirmation, publication is refused. The prompt expires after 60 seconds. After cancellation, wait up to 90 seconds before asking again.
+
+- This creates a published release with GitHub-generated notes. It cannot edit or delete releases, upload assets or send arbitrary API requests. Version tags start with a digit or `v` and a digit, followed by letters, digits, dots, underscores or hyphens. Use a lightweight tag or a single annotated tag pointing to a commit.
+- Protect release tags against changes. GitHub resolves existing tags at publication time. Blood Box checks the tag before and after confirmation and again after creation, but a concurrent change can still affect the release. If the response is interrupted or uncertain, check GitHub before retrying. No automatic retry or rollback occurs.
+- HTTP 201 returns the release link. Check repository approval for 403, pending requests or tag mismatch for 409, and desktop login, Zenity and gate access for 502. The login log records the tag and commit. A failed verification can log a denial even after GitHub created a release.
 
 ---
 

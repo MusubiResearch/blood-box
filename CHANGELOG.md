@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Arch package 0.8.0-5 adds desktop confirmation for publishing a GitHub release from an approved repository and an existing tag. Requires Zenity and GitHub CLI on the desktop.
+
+## 0.8.0-4 (2026-12-31)
 - GitHub (Ctrl+6) lists repositories from the desktop GitHub CLI account. Search by owner or repository and confirm access per agent. Manual entry remains available under **By agent**.
 - Tailscale (Ctrl+5) shows device availability and per-agent SSH permissions. Blocked SSH messages point to the desktop controls.
 - The read-only `check_host` tool reports conditional SSH access for unpinned hostnames that still need an address check.

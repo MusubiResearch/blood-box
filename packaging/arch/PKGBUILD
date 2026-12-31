@@ -3,7 +3,7 @@
 #   BLOODFW_WINDOW=1 makepkg -si    also the window (needs wgpu-native v29, see README.md)
 pkgname=blood-box
 pkgver=0.8.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Blood Firewall: AI apps keep their internet, trackers stay home (written in Blood)"
 arch=('x86_64')
 license=('MIT')
@@ -13,7 +13,7 @@ conflicts=('blood-security-box')
 provides=('blood-security-box')
 depends=('bubblewrap' 'python' 'systemd')
 makedepends=('clang' 'git')
-optdepends=('github-cli: GitHub login for approved repositories' 'openssh: SSH from inside the box' 'tailscale: pick devices by name')
+optdepends=('zenity: desktop confirmation for GitHub releases' 'github-cli: GitHub login for approved repositories' 'openssh: SSH from inside the box' 'tailscale: pick devices by name')
 if [ "${BLOODFW_WINDOW:-0}" = 1 ]; then
   depends+=('wayland' 'libxkbcommon' 'libxcb' 'harfbuzz' 'fontconfig' 'freetype2' 'vulkan-icd-loader')
 fi

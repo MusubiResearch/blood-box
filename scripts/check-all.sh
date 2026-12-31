@@ -27,6 +27,7 @@ units=$(cat policy/src/*.blood gate/src/*.blood cli/src/*.blood gui/src/*.blood 
 step "blood check" "ok: check.*"  blood check
 step "blood test"  "ok .*executed=$units passed=$units failed=0 skipped=0 refused=0"  env BLOOD_NO_VERDICT_CACHE=1 blood test
 step "lint"        "ok: 0 lint findings" blood lint
+step "release approval" "OK" python3 -B tests/release_test.py
 step "secrets"     "no secrets in [1-9][0-9]* files" sh scripts/secrets.sh
 step "build"       "built 5 programs" scripts/build.sh "$work/out"
 # Install, update and remove, in made-up homes. Every check written down in the file must have run.
