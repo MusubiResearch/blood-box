@@ -23,8 +23,8 @@ BEGIN, END = "# >>> blood-firewall >>>", "# <<< blood-firewall <<<"
 NOTE = "# claude and codex run inside the Blood Firewall box (BLOODFW_BYPASS=1 to skip). Remove with: bloodfw-setup --undo"
 # Lines written by setup 0.7.0 and older.
 OLD_NOTE = "# Blood Security Box: claude and codex run inside the Blood Firewall box (BLOODFW_BYPASS=1 to skip)"
-OLD_LINE = re.compile(r'^export PATH="[^"]*/(bloodfw|blood-security-box)/wrap:\$PATH"\s*$')
-WRAPS = re.compile(r"/(bloodfw|blood-security-box)/wrap(?![\w-])")  # any wrapper folder, of this or an older install
+OLD_LINE = re.compile(r'^export PATH="[^"]*/(bloodfw|blood-box|blood-security-box)/wrap:\$PATH"\s*$')
+WRAPS = re.compile(r"/(bloodfw|blood-box|blood-security-box)/wrap(?![\w-])")  # any wrapper folder, of this or an older install
 MCP_NAME = "blood-firewall"
 
 class Stop(Exception):
@@ -72,8 +72,8 @@ class Setup:
             raise Stop("HOME is not set to a folder")
         h = self.home
         prefix = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-        self.lib = f"{prefix}/lib/blood-security-box"
-        self.share = f"{prefix}/share/blood-security-box"
+        self.lib = f"{prefix}/lib/blood-box"
+        self.share = f"{prefix}/share/blood-box"
         self.packaged_unit = f"{prefix}/lib/systemd/user/{UNIT}.service"
         self.gate = f"{self.lib}/bin/bloodfw-gate"
         self.wrap = f"{self.lib}/wrap"
@@ -261,11 +261,12 @@ class Setup:
         return {"bash": f"{h}/.bashrc", "zsh": f"{os.environ.get('ZDOTDIR') or h}/.zshrc",
                 "fish": f"{self.config}/fish/config.fish"}
 
-    def shell_line(self, shell):
+    def shell_line(self, shell, legacy=False):
         """Does nothing if the package has been removed."""
+        wrap = os.path.join(os.path.dirname(self.lib), "blood-security-box/wrap") if legacy else self.wrap
         if shell == "fish":
-            return f'if test -d "{self.wrap}"; fish_add_path --path --prepend --move "{self.wrap}"; end'
-        return f'if [ -d "{self.wrap}" ]; then export PATH="{self.wrap}:$PATH"; fi'
+            return f'if test -d "{wrap}"; fish_add_path --path --prepend --move "{wrap}"; end'
+        return f'if [ -d "{wrap}" ]; then export PATH="{wrap}:$PATH"; fi'
 
     def install_shell(self, shell):
         files = self.rc_files()
@@ -282,6 +283,15 @@ class Setup:
             if OLD_LINE.match(old):
                 say(f"Replacing this line in {path}: {old}")
                 self.change(key).setdefault("replaced", []).append(old)
+        # Only migrate the exact generated line inside a complete managed block.
+        lines = clean.splitlines(keepends=True)
+        bare = clean.splitlines()
+        if BEGIN in bare and END in bare[bare.index(BEGIN) + 1:]:
+            start = bare.index(BEGIN) + 1
+            for i in range(start, bare.index(END, start)):
+                if bare[i] == self.shell_line(shell, legacy=True):
+                    lines[i] = line + lines[i][len(bare[i]):]
+            clean = "".join(lines)
         if BEGIN in clean.splitlines():
             if line not in clean.splitlines():
                 say(f"You changed the Blood Firewall block in {path}. Left as it is.")
@@ -305,6 +315,7 @@ class Setup:
             key, text = f"shell:{path}", read(path)
             entry = self.m["changes"].get(key, {})
             ours = {BEGIN, END, NOTE, self.shell_line("bash"), self.shell_line("fish")}
+            ours.update(self.shell_line(sh, legacy=True) for sh in ("bash", "fish"))
             clean = drop_old_lines(drop_block(text, ours))
             if entry.get("added_newline") and clean.endswith("\n") and clean != text:
                 clean = clean[:-1]

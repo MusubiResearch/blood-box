@@ -29,7 +29,7 @@ pub fn find_assets() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let exe = std.sys.Process.self_path() ?? ""
     let repo = "${std.path.parent(std.path.parent(exe) ?? "") ?? ""}/app/logos"
-    let tries: Vec<str> = [std.sys.Env.var("BLOODFW_ASSETS") ?? "", "/usr/share/blood-security-box/logos", "$home/.local/share/blood-security-box/logos", repo]
+    let tries: Vec<str> = [std.sys.Env.var("BLOODFW_ASSETS") ?? "", "/usr/share/blood-box/logos", "$home/.local/share/blood-box/logos", repo]
     for t in tries { if !t.is_empty() && (std.sys.Fs.exists("$t/claude.png") ?? false) { return t.clone() } }
     ""
 }

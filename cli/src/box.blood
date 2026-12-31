@@ -118,8 +118,8 @@ pub fn collect_box_env(app: str, host_vars: Vec<(str, str)>) -> Vec<(str, str)> 
 
 /// True if `p` looks like a Blood Firewall wrapper directory (must never be on box PATH or tool mounts).
 pub fn is_wrap_dir(p: str) -> bool {
-    p.ends_with("/bloodfw/wrap") || p.ends_with("/blood-security-box/wrap") || p.ends_with("/jail/wrap")
-        || p.contains("/bloodfw/wrap/") || p.contains("/blood-security-box/wrap/")
+    p.ends_with("/bloodfw/wrap") || p.ends_with("/blood-box/wrap") || p.ends_with("/blood-security-box/wrap") || p.ends_with("/jail/wrap")
+        || p.contains("/bloodfw/wrap/") || p.contains("/blood-box/wrap/") || p.contains("/blood-security-box/wrap/")
 }
 
 /// True if `p` is Omarchy's account dispatcher directory.
@@ -267,7 +267,7 @@ pub fn build_box_argv(spec: BoxSpec) -> Vec<str> {
     argv.push("--symlink"); argv.push("usr/lib"); argv.push("/lib")
     argv.push("--symlink"); argv.push("usr/lib"); argv.push("/lib64")
     if spec.hide_usr_wrap {
-        argv.push("--tmpfs"); argv.push("/usr/lib/blood-security-box/wrap")
+        argv.push("--tmpfs"); argv.push("/usr/lib/blood-box/wrap")
     }
 
     // Minimal /dev, fresh /proc, /tmp, /run, /var.
@@ -825,7 +825,7 @@ pub fn run(app: str, cmd: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, st
         }
         "$sdir/logins/$app"
     } else { "" }
-    let hide_usr_wrap = std.sys.Fs.exists("/usr/lib/blood-security-box/wrap") ?? false
+    let hide_usr_wrap = std.sys.Fs.exists("/usr/lib/blood-box/wrap") ?? false
     let relaxed_codex = app == "codex"
 
     let spec = BoxSpec {
@@ -927,9 +927,9 @@ test "build_box_argv uses --bind-fd/--ro-bind-fd and enforces Landlock and termi
         sock: "/run/user/1000/bloodfw/claude.sock",
         view_dir: "/run/user/1000/bloodfw/view/claude",
         gate_alive: "/run/user/1000/bloodfw/gate.alive",
-        gate_bin: "/usr/lib/blood-security-box/bin/bloodfw-gate",
-        box_exec_bin: "/usr/lib/blood-security-box/bin/bloodfw-box-exec",
-        cli_bin: "/usr/lib/blood-security-box/bin/bloodfw",
+        gate_bin: "/usr/lib/blood-box/bin/bloodfw-gate",
+        box_exec_bin: "/usr/lib/blood-box/bin/bloodfw-box-exec",
+        cli_bin: "/usr/lib/blood-box/bin/bloodfw",
         box_marker: "/run/user/1000/bloodfw/in-box.claude",
         ssh_cfg: "/run/user/1000/bloodfw/ssh_config.claude",
         runtime_dir: "/run/user/1000",

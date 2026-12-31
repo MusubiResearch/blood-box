@@ -14,7 +14,7 @@ import threading
 import time
 
 SITE = "github.com"
-CLI = "/usr/lib/blood-security-box/bin/bloodfw"
+CLI = "/usr/lib/blood-box/bin/bloodfw"
 GH = "/usr/bin/gh"
 LIMIT = 128 << 20
 PATH = re.compile(rb"/github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,104})/(info/refs\?service=)?(git-(?:upload|receive)-pack)")

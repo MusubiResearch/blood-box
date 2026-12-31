@@ -15,7 +15,7 @@
 [![Version](https://img.shields.io/badge/version-0.8.0-b91c1c?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-222222?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Omarchy%20%2F%20Arch)-1793d1?style=flat-square)](#install)
-[![Language](https://img.shields.io/badge/written%20in-Blood%200.0.26-881337?style=flat-square)](https://blood-lang.org)
+[![Language](https://img.shields.io/badge/written%20in-Blood%200.0.28-881337?style=flat-square)](https://blood-lang.org)
 
 [Overview](#overview) • [Architecture](#architecture) • [Quickstart](#install) • [CLI & Rules](#usage) • [Key Door & Devices](#github-logins-key-door) • [Benchmarks](#benchmarks) • [Security Model](#security-model--limits)
 
@@ -27,7 +27,7 @@
   <img src="docs/screenshot.png" alt="Blood Box — Blood Firewall native window showing Filtering on, blocked telemetry, and per-app Shield modes" width="860">
 </p>
 
-> **Early software.** Written in [Blood](https://blood-lang.org) 0.0.26 (pre-alpha). Blood Box is a local-first privacy and containment layer that keeps agents from phoning home or wandering across your filesystem and network. It is not a hardened VM boundary against hostile kernel exploits.
+> **Early software.** Written in [Blood](https://blood-lang.org) 0.0.28 (pre-alpha). Blood Box is a local-first privacy and containment layer that keeps agents from phoning home or wandering across your filesystem and network. It is not a hardened VM boundary against hostile kernel exploits.
 
 ---
 
@@ -105,7 +105,7 @@ Measured on one Arch/Omarchy machine (2026-12-29):
   ```bash
   sudo pacman -S --needed base-devel clang git bubblewrap python
   ```
-- **Blood 0.0.26** on `PATH` ([blood-lang.org](https://blood-lang.org)) and **Clang 23** (set `BLOOD_CC=/path/to/clang` if needed).
+- **Blood 0.0.28** on `PATH` ([blood-lang.org](https://blood-lang.org)) and **Clang 23** (set `BLOOD_CC=/path/to/clang` if needed).
 - *(Optional, for `bloodfw-gui` only)*: [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) headers in `/usr/local/include/webgpu` and `libwgpu_native.so` in `/usr/local/lib`, on Wayland.
 
 ### Build & Setup
@@ -120,7 +120,7 @@ bloodfw-setup                     # run as your own user, not root
 bloodfw-setup --t3 --mcp          # optional: wire T3 Code (close it first) and read-only MCP
 ```
 
-Binaries install under `/usr/lib/blood-security-box` (owned by root). Your rules and state live in your real home (`~/.config/bloodfw/rules`, `~/.local/state/bloodfw`), which boxed agents cannot see or modify.
+Binaries install under `/usr/lib/blood-box` (owned by root). Your rules and state live in your real home (`~/.config/bloodfw/rules`, `~/.local/state/bloodfw`), which boxed agents cannot see or modify.
 
 ### First Use
 Open a new terminal, initialize private homes, approve a project folder, and launch:
@@ -129,7 +129,7 @@ Open a new terminal, initialize private homes, approve a project folder, and lau
 bloodfw box-setup claude               # creates private home; asks before copying safe settings/tools
 bloodfw box-setup codex
 bloodfw allow-project claude ~/myproj  # approve a project folder
-command -v claude                      # /usr/lib/blood-security-box/wrap/claude
+command -v claude                      # /usr/lib/blood-box/wrap/claude
 claude                                 # starts boxed; log in once inside
 bloodfw status                         # inspect modes, allowed, and blocked counts
 ```
@@ -156,22 +156,24 @@ bloodfw-gui                             # launch native window (if built)
 ```
 
 ### Rules (`~/.config/bloodfw/rules`)
-```text
-mode * shield
-allow claude api.anthropic.com
-# Open one port on a bare IP (private or public)
-allow claude 192.168.1.50 8080
-# Approved Tailscale device (SSH only, pinned IP)
-device claude devbox.tail-example.ts.net 100.64.0.9
-# Manual SSH rules (port 22)
-ssh claude nas.tail-example.ts.net 100.64.0.10
-ssh claude github.com
-# Deny trackers
-deny * metrics.cursor.sh
-deny codex ab.chatgpt.com
-# Allow loopback port on this machine
-local claude 3773
-```
+Rules live in `~/.config/bloodfw/rules`:
+
+    mode * shield
+    allow claude api.anthropic.com
+    # open one port on a bare IP address, private or public
+    allow claude 192.168.1.50 8080
+    # one approved device, as `bloodfw allow-device` writes it (SSH only, pinned to its address)
+    device claude devbox.tail-example.ts.net 100.64.0.9
+    # by hand: SSH (port 22) to a named device pinned to its address, a bare Tailscale/LAN IP, or a public host
+    ssh claude nas.tail-example.ts.net 100.64.0.10
+    ssh claude 192.168.1.50
+    ssh claude github.com
+    # open one other service on a named device pinned to its address
+    allow claude devbox.tail-example.ts.net 100.64.0.9 8080
+    deny * metrics.cursor.sh
+    deny codex ab.chatgpt.com
+    # let the box reach this machine's port 3773
+    local claude 3773
 
 Every deny rule in `rules/default.rules` cites a public source. A rules file without any `deny` line must include `no-blocklist` (which never disables private-address protection).
 
@@ -222,7 +224,7 @@ Inside the box, `ssh`, `scp`, and Git over SSH route through the firewall's door
 - **Environment isolation:** Starts empty; forwards only terminal/locale/editor, proxy, `BLOODFW_APP`, `T3CODE_*`/`MCP_*`, and that agent's own maker API variables. Never forwards another maker's keys, `LD_*`, `DBUS_*`, `SSH_*`, `GIT_SSH_COMMAND`, or `*_CONFIG_DIR`.
 - **Bypass:** `BLOODFW_BYPASS=1 <agent>` skips the firewall from a normal host terminal only; it is stripped and ignored inside the box.
 
-### Known Limits
+### Still Open and Known Limits
 - Telemetry sent to the same hostname as an allowed API cannot be split by hostname; use the app's own opt-out switch.
 - The gate inspects connection setup, not encrypted TLS/SSH payloads.
 - DNS lookups and connects run sequentially in one loop (up to 5s per address).
@@ -235,22 +237,32 @@ Inside the box, `ssh`, `scp`, and Git over SSH route through the firewall's door
 <summary><strong>Update, rollback, and uninstall instructions</strong></summary>
 
 ### Update
+Close running agents. From the repository root, save the exact archive for the installed version before updating. This example uses the previous package name. Substitute your actual archive path, including the version and package revision. Stop if the copy fails or the backup already exists.
+
 ```bash
-cp packaging/arch/blood-security-box-*.pkg.tar.zst ~/   # keep rollback copy
-cd packaging/arch && makepkg -sif                       # add BLOODFW_WINDOW=1 if using GUI
-bloodfw-setup --restart
+previous=packaging/arch/blood-security-box-0.8.0-1-x86_64.pkg.tar.zst
+mkdir "$HOME/blood-box-rollback" && cp "$previous" "$HOME/blood-box-rollback/previous.pkg.tar.zst"
+```
+
+After updating the source, build and restart. Add `BLOODFW_WINDOW=1` before `makepkg` for the window. Confirm replacement of the old package if prompted.
+
+```bash
+(cd packaging/arch && makepkg -sif) && bloodfw-setup --restart
 ```
 
 ### Rollback
+Close running agents. Undo the current setup before switching back so the earlier version can recreate its own launcher paths. Repeat any optional setup flags you used, such as `--t3 --mcp`.
+
 ```bash
-sudo pacman -U ~/blood-security-box-0.7.0-1-x86_64.pkg.tar.zst
-bloodfw-setup --restart
+bloodfw-setup --undo &&
+  sudo pacman -U "$HOME/blood-box-rollback/previous.pkg.tar.zst" &&
+  bloodfw-setup --restart
 ```
 
 ### Remove
 ```bash
 bloodfw-setup --undo
-sudo pacman -R blood-security-box
+sudo pacman -R blood-box
 ```
 Your rules (`~/.config/bloodfw/rules`), logs (`~/.local/state/bloodfw`), and backups are preserved.
 

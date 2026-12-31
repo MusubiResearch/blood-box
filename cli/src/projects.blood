@@ -491,7 +491,7 @@ test "projects file format roundtrips spaces, tabs, backslashes and unicode" {
 }
 
 test "forbidden project paths refuse home, hidden home folders, bin dir, firewall files, and system dirs" {
-    let host = HostPaths { real_home: "/home/demo", rdir: "/run/user/1000/bloodfw", bin_dir: "/usr/lib/blood-security-box/bin" }
+    let host = HostPaths { real_home: "/home/demo", rdir: "/run/user/1000/bloodfw", bin_dir: "/usr/lib/blood-box/bin" }
     assert check_project_forbidden("/", host).is_some()
     assert check_project_forbidden("/home", host).is_some()
     assert check_project_forbidden("/home/demo", host).is_some()
@@ -501,12 +501,12 @@ test "forbidden project paths refuse home, hidden home folders, bin dir, firewal
     assert check_project_forbidden("/home/demo/.ssh", host).is_some()
     assert check_project_forbidden("/home/demo/.my-hidden-proj", host).is_some()
     assert check_project_forbidden("/home/demo/.my-hidden-proj/sub", host).is_some()
-    assert check_project_forbidden("/usr/lib/blood-security-box/bin", host).is_some()
-    assert check_project_forbidden("/usr/lib/blood-security-box", host).is_some()
+    assert check_project_forbidden("/usr/lib/blood-box/bin", host).is_some()
+    assert check_project_forbidden("/usr/lib/blood-box", host).is_some()
     assert check_project_forbidden("/etc", host).is_some()
     assert check_project_forbidden("/run/user/1000/bloodfw", host).is_some()
     // A dotfiles folder that a link in the home leads to is refused, from both sides.
-    let linked = HostPaths { real_home: "/home/demo", rdir: "/run/user/1000/bloodfw", bin_dir: "/usr/lib/blood-security-box/bin", real: ["/home/demo/dotfiles/bloodfw"] }
+    let linked = HostPaths { real_home: "/home/demo", rdir: "/run/user/1000/bloodfw", bin_dir: "/usr/lib/blood-box/bin", real: ["/home/demo/dotfiles/bloodfw"] }
     assert check_project_forbidden("/home/demo/dotfiles", linked).is_some()
     assert check_project_forbidden("/home/demo/dotfiles/bloodfw", linked).is_some()
     assert check_project_forbidden("/home/demo/other", linked).is_none()

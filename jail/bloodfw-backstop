@@ -1,6 +1,6 @@
 #!/bin/sh
 # NOT SHIPPED. Do not install or run: the root part trusts output from a user's program and is not safe yet.
-# Blood Security Box backstop (root). Generates as the user, checks it only touches table inet bloodfw, applies.
+# Blood Box backstop (root). Generates as the user, checks it only touches table inet bloodfw, applies.
 set -e
 U="${1:?usage: bloodfw-backstop USER}"
 BFW=$(command -v bloodfw || true); [ -x /home/$U/.local/bin/bloodfw ] && BFW=/home/$U/.local/bin/bloodfw

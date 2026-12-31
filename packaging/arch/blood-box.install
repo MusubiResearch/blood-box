@@ -1,6 +1,6 @@
 post_install() {
   cat <<'MSG'
-==> Blood Security Box installed. As your own user (not root), run:
+==> Blood Box installed. As your own user (not root), run:
       bloodfw-setup              (gate, rules, claude and codex in the box)
       bloodfw-setup --t3 --mcp   (also T3 Code and the read-only MCP)
       bloodfw box-setup claude   (create private home, copy safe settings)
@@ -9,7 +9,7 @@ MSG
 }
 post_upgrade() {
   cat <<'MSG'
-==> Blood Security Box updated. The command line and wrappers are new now. A running gate keeps the old
+==> Blood Box updated. The command line and wrappers are new now. A running gate keeps the old
     program until each user runs:
       bloodfw-setup --restart    (running agents lose their connection and must be restarted)
     If you have not set up private homes yet, run:

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Blood Security Box: run this AI agent inside the Blood Firewall box.
+# Blood Box: run this AI agent inside the Blood Firewall box.
 # Named after the agent it wraps (claude, codex, ...). Finds the real program later in PATH.
 # Skip the box once (outside the box only):  BLOODFW_BYPASS=1 <agent> ...
 name=$(basename "$0"); here=$(cd "$(dirname "$0")" && pwd)

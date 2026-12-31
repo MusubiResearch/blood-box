@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- The app is now called Blood Box everywhere (was Blood Security Box). The package is `blood-box`; the old
+  install path stays as a link. Commands are unchanged (`bloodfw`).
+- Built with Blood 0.0.28.
+
 ## 0.8.0 (2026-12-30)
 - Private box:
   - Boxed agents no longer see your real home, firewall rules/settings/logs, service files, shell startup files, session bus, Tailscale socket, or other agents' homes. Each app gets a lasting private home at `~/.local/share/bloodfw/homes/APP` mounted at your normal home path, read-only `/usr`, a small made-up `/etc`, fresh `/tmp`, `/run` and `/var`, and only its own gate socket and read-only view folder.

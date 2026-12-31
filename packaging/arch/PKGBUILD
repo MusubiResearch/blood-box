@@ -1,19 +1,23 @@
-# Blood Security Box: local Arch package, built from this source folder. Not published anywhere.
+# Blood Box: local Arch package, built from this source folder. Not published anywhere.
 #   makepkg -si                     gate, command line and MCP
 #   BLOODFW_WINDOW=1 makepkg -si    also the window (needs wgpu-native v29, see README.md)
-pkgname=blood-security-box
+pkgname=blood-box
 pkgver=0.8.0
-pkgrel=1
+pkgrel=3
 pkgdesc="Blood Firewall: AI apps keep their internet, trackers stay home (written in Blood)"
 arch=('x86_64')
 license=('MIT')
+# The package was called blood-security-box. This one takes its place.
+replaces=('blood-security-box')
+conflicts=('blood-security-box')
+provides=('blood-security-box')
 depends=('bubblewrap' 'python' 'systemd')
 makedepends=('clang' 'git')
 optdepends=('github-cli: GitHub login for approved repositories' 'openssh: SSH from inside the box' 'tailscale: pick devices by name')
 if [ "${BLOODFW_WINDOW:-0}" = 1 ]; then
   depends+=('wayland' 'libxkbcommon' 'libxcb' 'harfbuzz' 'fontconfig' 'freetype2' 'vulkan-icd-loader')
 fi
-install=blood-security-box.install
+install=blood-box.install
 options=('!strip' '!debug')
 
 # Blood's downloads, cache and store go into a new folder for every build, so no earlier build is used.
@@ -25,14 +29,14 @@ _blood_env() {
   export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
 }
 
-_fail() { printf 'blood-security-box: %s\n' "$@" >&2; return 1; }
+_fail() { printf 'blood-box: %s\n' "$@" >&2; return 1; }
 
 prepare() {
   export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
-  command -v blood >/dev/null || _fail "Blood 0.0.26 is not on PATH. Get it from https://blood-lang.org"
+  command -v blood >/dev/null || _fail "Blood 0.0.28 is not on PATH. Get it from https://blood-lang.org"
   case "$(blood --version)" in
-    "blood 0.0.26"|"blood 0.0.26 "*) ;;
-    *) _fail "this needs Blood 0.0.26, found: $(blood --version)" ;;
+    "blood 0.0.28"|"blood 0.0.28 "*) ;;
+    *) _fail "this needs Blood 0.0.28, found: $(blood --version)" ;;
   esac
   [ -x "$BLOOD_CC" ] || _fail "Clang 23 is missing: sudo pacman -S clang"
   local major; major=$("$BLOOD_CC" -dumpversion); major=${major%%.*}
@@ -43,7 +47,7 @@ prepare() {
       _fail "the window needs wgpu-native v29 (include/webgpu and libwgpu_native.so) in /usr/local." \
             "Get it from https://github.com/gfx-rs/wgpu-native/releases or build without BLOODFW_WINDOW=1."
   fi
-  mktemp -d "${TMPDIR:-/var/tmp}/blood-security-box.XXXXXX" > "$srcdir/blood-tmp"
+  mktemp -d "${TMPDIR:-/var/tmp}/blood-box.XXXXXX" > "$srcdir/blood-tmp"
   _blood_env
   (cd "$startdir/../.." && blood pkg fetch) || {
     local tmp; tmp=$(cat "$srcdir/blood-tmp"); chmod -R u+w "$tmp" && rm -r -- "$tmp"

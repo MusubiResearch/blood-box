@@ -24,7 +24,7 @@ fn about_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
         app_icon(s, mut v, "logo", "blood-firewall", if f.short { 44.0 } else { 64.0 })
         v.col("t", ui.Box { gap: 2.0 }) { mut v =>
             title(mut v, p, "n", "Blood Firewall")
-            sub(mut v, p, "ver", "Version $VERSION · part of Blood Security Box")
+            sub(mut v, p, "ver", "Version $VERSION · part of Blood Box")
         }
     }
     let notes = about_notes()

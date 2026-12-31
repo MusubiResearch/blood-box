@@ -1,4 +1,4 @@
-/// bloodfw: the Blood Firewall command line (Blood Security Box, tool 1).
+/// bloodfw: the Blood Firewall command line (Blood Box, tool 1).
 ///   bloodfw status                         modes per app, and allowed/blocked counts from the gate log
 ///   bloodfw mode APP MODE                  set APP to shield | strict | offline | off (gate picks it up within 1 s)
 ///   bloodfw run APP [CMD ARGS...]          start CMD (default APP) in a private box with no network except the gate

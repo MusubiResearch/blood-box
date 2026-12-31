@@ -33,7 +33,7 @@ def stop():
     if pid(): os.killpg(pid(), signal.SIGKILL)
 def start():
     stop()
-    line = next(l for l in open(unit) if l.startswith("ExecStart="))[10:].replace("/usr/lib/blood-security-box", pkg + "/usr/lib/blood-security-box")
+    line = next(l for l in open(unit) if l.startswith("ExecStart="))[10:].replace("/usr/lib/blood-box", pkg + "/usr/lib/blood-box")
     argv = shlex.split(line.replace("%h", home).replace("%t", rt))
     if not os.path.exists(argv[0]): sys.exit("stand-in: no " + argv[0])
     os.makedirs(rt + "/bloodfw", exist_ok=True)
@@ -92,7 +92,7 @@ class Env:
                 (self.tools / n).symlink_to(found)
         self.bins = bins
         self.root = self.dir / "pkg"
-        self.lib, self.wrap = self.root / "usr/lib/blood-security-box", self.root / "usr/lib/blood-security-box/wrap"
+        self.lib, self.wrap = self.root / "usr/lib/blood-box", self.root / "usr/lib/blood-box/wrap"
         self.package()
         self.env = {"HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.rt), "FAKE": str(self.fake), "SHELL": "/usr/bin/bash",
                     "XDG_CONFIG_HOME": str(self.home / ".config"), "XDG_STATE_HOME": str(self.home / ".local/state"),
@@ -259,8 +259,8 @@ def test_refuses_and_writes_nothing(E):
     e = E(); put(e.path(".t3/userdata/settings.json"), "{broken"); refused(e, "not valid T3 Code settings", "--t3")
     e = E(); put(e.path(".codex/config.toml"), "= nope"); refused(e, "not valid TOML", "--mcp")
     e = E(); (e.tools / "bwrap").unlink(); refused(e, "bubblewrap is missing")
-    e = E(); (e.root / "usr/lib/blood-security-box/bin/bloodfw-gate").unlink(); refused(e, "not complete")
-    e = E(); (e.root / "usr/lib/blood-security-box/bin/bloodfw-box-exec").unlink(); refused(e, "not complete")
+    e = E(); (e.root / "usr/lib/blood-box/bin/bloodfw-gate").unlink(); refused(e, "not complete")
+    e = E(); (e.root / "usr/lib/blood-box/bin/bloodfw-box-exec").unlink(); refused(e, "not complete")
     e = E(); (e.root / "usr/lib/systemd/user/bloodfw-gate.service").unlink(); refused(e, "not complete")
     e = E()
     r = subprocess.run([str(ROOT / "app/bloodfw-setup")], env=e.env, capture_output=True, text=True, timeout=30)
@@ -415,7 +415,7 @@ def hand_install(e, running=True):
     for n in ("claude", "codex", "t3-codex"):
         put(e.path(f".local/share/bloodfw/wrap/{n}"), (ROOT / f"jail/wrap/{n}").read_text(), 0o755)
     put(e.path(".config/systemd/user/bloodfw-gate.service"),
-        (ROOT / "packaging/arch/bloodfw-gate.service").read_text().replace("/usr/lib/blood-security-box/bin", "%h/.local/bin"))
+        (ROOT / "packaging/arch/bloodfw-gate.service").read_text().replace("/usr/lib/blood-box/bin", "%h/.local/bin"))
     put(e.path(".config/bloodfw/rules"), (ROOT / "rules/default.rules").read_text())
     put(e.path(".bashrc"), 'a=1\nexport PATH="$HOME/.local/share/bloodfw/wrap:$PATH"\n')
     wrap, mcp = e.path(".local/share/bloodfw/wrap"), str(e.path(".local/bin/bloodfw-mcp"))
@@ -492,7 +492,7 @@ def test_package_removed_without_undo(E):
     r = e.sh("bash", f"claude >/dev/null 2>&1; rm -r {e.lib}; claude 2>/dev/null; echo $?; hash -r; claude").split("\n")
     assert r[0] == "127", r
     unboxed(e, r[-1], "claude")
-    install = (ROOT / "packaging/arch/blood-security-box.install").read_text()
+    install = (ROOT / "packaging/arch/blood-box.install").read_text()
     assert "hash -r" in install and "T3 Code still points at the" in install and "binaryPath" in install and "BEFORE" in install
 
 
@@ -544,6 +544,33 @@ def test_undo_cleans_up_an_older_setup(E):
     assert json.loads(e.text(".claude.json"))["mcpServers"] == {}
 
 
+def test_readme_rollback_uses_the_saved_archive(E):
+    readme = (ROOT / "README.md").read_text()
+    update, rollback = readme.split("### Update\n", 1)[1].split("### Rollback\n", 1)
+    saved = next(line.split('cp "$previous" ')[1] for line in update.splitlines() if 'cp "$previous" ' in line)
+    assert saved.startswith('"$HOME/') and saved.endswith('.pkg.tar.zst"'), saved
+    assert f"sudo pacman -U {saved} &&" in rollback.split("### Remove")[0]
+
+
+def test_renamed_package_shell_upgrade_and_direct_undo(E):
+    old = "/usr/lib/blood-security-box/wrap"
+    for upgrade in (False, True):
+        e = E()
+        for shell, path in (("bash", ".bashrc"), ("zsh", ".zshrc"), ("fish", ".config/fish/config.fish")):
+            line = (f'if test -d "{old}"; fish_add_path --path --prepend --move "{old}"; end'
+                    if shell == "fish" else f'if [ -d "{old}" ]; then export PATH="{old}:$PATH"; fi')
+            line = line.replace(old, str(e.root) + old)
+            put(e.path(path), "# mine\n# >>> blood-firewall >>>\n"
+                "# claude and codex run inside the Blood Firewall box (BLOODFW_BYPASS=1 to skip). Remove with: bloodfw-setup --undo\n"
+                + line + "\n# keep this\n# <<< blood-firewall <<<\n")
+            if upgrade:
+                e.setup("--shell", shell)
+                assert old not in e.text(path) and str(e.wrap) in e.text(path), e.text(path)
+        e.setup("--undo")
+        for path in (".bashrc", ".zshrc", ".config/fish/config.fish"):
+            assert e.text(path) == "# mine\n# keep this\n", e.text(path)
+
+
 def test_symlinked_shell_file_stays_a_link(E):
     e = E(); put(e.path("dotfiles/bashrc"), "a=1\n"); e.path(".bashrc").symlink_to("dotfiles/bashrc")
     e.setup(); assert e.path(".bashrc").is_symlink() and str(e.wrap) in e.text("dotfiles/bashrc")
@@ -555,16 +582,19 @@ def test_package_holds_no_backstop_and_no_source_paths(E):
     files = [p for p in e.root.rglob("*") if p.is_file() and not p.is_symlink()]
     names = [str(p.relative_to(e.root)) for p in files]
     assert not [n for n in names if "backstop" in n or n.endswith("INSTALL.md") or "libwgpu" in n], names
+    # Launchers written before the rename name the old folder: it must still lead to the programs and wrappers.
+    old = e.root / "usr/lib/blood-security-box"
+    assert os.readlink(old) == "blood-box" and (old / "wrap/claude").is_file() and (old / "bin/bloodfw").is_file()
     for n in ("bloodfw", "bloodfw-gate", "bloodfw-mcp"):
-        assert os.readlink(e.root / "usr/bin" / n) == f"../lib/blood-security-box/bin/{n}"
+        assert os.readlink(e.root / "usr/bin" / n) == f"../lib/blood-box/bin/{n}"
     unit = (e.root / "usr/lib/systemd/user/bloodfw-gate.service").read_text()
-    assert "ExecStart=/usr/lib/blood-security-box/bin/bloodfw-gate " in unit
+    assert "ExecStart=/usr/lib/blood-box/bin/bloodfw-gate " in unit
     for p in files:
         if p.parent != e.lib / "bin":
             assert str(ROOT).encode() not in p.read_bytes(), p
     pkgbuild = (ROOT / "packaging/arch/PKGBUILD").read_text()
     assert "backstop" not in pkgbuild and "$top/bin/" not in pkgbuild and "install -Dm755 /usr/local" not in pkgbuild
-    assert "backstop" not in (ROOT / "packaging/arch/blood-security-box.install").read_text()
+    assert "backstop" not in (ROOT / "packaging/arch/blood-box.install").read_text()
 
 
 def test_setup_private_box_guidance_and_undo_keeps_homes(E):

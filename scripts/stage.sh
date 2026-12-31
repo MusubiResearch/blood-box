@@ -5,9 +5,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 build=$1; usr=$2/usr
-lib=$usr/lib/blood-security-box; share=$usr/share/blood-security-box; doc=$usr/share/doc/blood-security-box
-# Programs live in lib/blood-security-box; bin holds links to them. Nothing is copied into a user's home.
-link() { mkdir -p "$usr/bin"; ln -sfn "../lib/blood-security-box/bin/$1" "$usr/bin/$1"; }
+lib=$usr/lib/blood-box; share=$usr/share/blood-box; doc=$usr/share/doc/blood-box
+# Programs live in lib/blood-box; bin holds links to them. Nothing is copied into a user's home.
+# Launchers and shell lines written before the rename still point at the old folder.
+mkdir -p "$usr/lib"; ln -sfn blood-box "$usr/lib/blood-security-box"
+link() { mkdir -p "$usr/bin"; ln -sfn "../lib/blood-box/bin/$1" "$usr/bin/$1"; }
 for name in bloodfw bloodfw-gate bloodfw-mcp; do
   install -Dm755 "$build/$name" "$lib/bin/$name"
   link "$name"
@@ -19,7 +21,7 @@ install -Dm755 app/bloodfw-setup "$usr/bin/bloodfw-setup"
 for name in claude codex t3-claude t3-codex; do install -Dm755 "jail/wrap/$name" "$lib/wrap/$name"; done
 install -Dm644 rules/default.rules "$share/default.rules"
 install -Dm644 packaging/arch/bloodfw-gate.service "$usr/lib/systemd/user/bloodfw-gate.service"
-install -Dm644 LICENSE "$usr/share/licenses/blood-security-box/LICENSE"
+install -Dm644 LICENSE "$usr/share/licenses/blood-box/LICENSE"
 install -Dm644 README.md "$doc/README.md"
 if [ -e "$build/bloodfw-gui" ]; then
   install -Dm755 "$build/bloodfw-gui" "$lib/bin/bloodfw-gui"

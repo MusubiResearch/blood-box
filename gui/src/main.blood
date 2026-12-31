@@ -1,4 +1,4 @@
-/// Blood Firewall window (Blood Security Box, tool 1).
+/// Blood Firewall window (Blood Box, tool 1).
 /// Six pages: Home (one status message, then the apps), Activity (what was blocked and why), Rules, Devices, Logins, About.
 /// Home opens a page where one app's mode is picked and then applied with a button.
 /// Re-reads the rules, log and the gate's published state every second.

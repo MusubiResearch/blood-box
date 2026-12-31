@@ -356,6 +356,7 @@ class Env:
 
     def start(self):
         out, err = open(self.logf, "ab"), open(self.dir / "gate.err", "ab")
+        self.began = time.time()
         self.gate = subprocess.Popen([f"{self.bin}/bloodfw-gate", str(self.rules), *[f"{a}=unix:{self.sock(a)}" for a in self.apps]],
                                      env=self.env, stdout=out, stderr=err)
         self.procs.append(self.gate)
@@ -368,6 +369,8 @@ class Env:
                 # Every socket, not only the first: the gate opens them one after another.
                 for app in self.apps:
                     with socket.socket(socket.AF_UNIX) as s: s.connect(self.sock(app))
+                # The gate publishes its state just after its sockets open; until then `status` says stopped.
+                if (self.run / "bloodfw/state.json").stat().st_mtime < self.began - 0.05: raise OSError("state not published yet")
                 return True
             except OSError: time.sleep(0.02)
         return False
@@ -2866,9 +2869,18 @@ def test_box_terminal_pty_t3_attachments_and_door_readiness(T):
     txt = out.decode("utf-8", errors="replace")
     assert "TTY=True TERM=xterm-256color CT=truecolor" in txt and "ECHO=hi-term" in txt and "RESIZE=120x40" in txt and "GOT_SIGINT" in txt and "DOOR_OK" in txt and "DONE w=True i=True" in txt, (p.returncode, txt)
     # An agent that does not handle Ctrl+C or Ctrl+\\ still ends on it.
+    # Ctrl+\\ kills it with SIGQUIT, so keep that stand-in non-dumpable to avoid a crash notification.
+    stand_in = """
+import ctypes, os, time
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(4, 0, 0, 0, 0) == 0, os.strerror(ctypes.get_errno())
+print('READY', flush=True)
+time.sleep(8)
+"""
     for key, code in ((b"\x03", 130), (b"\x1c", 131)):
         m, s = pty.openpty()
-        p = subprocess.Popen([f"{e.bin}/bloodfw", "run", "claude", "/usr/bin/sh", "-c", "echo READY; exec sleep 8"],
+        agent = ["/usr/bin/sh", "-c", "echo READY; exec sleep 8"] if key == b"\x03" else [PY, "-B", "-u", "-c", stand_in]
+        p = subprocess.Popen([f"{e.bin}/bloodfw", "run", "claude", *agent],
                              env={**e.env, "TERM": "xterm-256color"}, cwd=proj, stdin=s, stdout=s, stderr=s, close_fds=True, preexec_fn=preexec)
         os.close(s); out = bytearray(); end = time.time() + 8
         while b"READY" not in out and time.time() < end:
