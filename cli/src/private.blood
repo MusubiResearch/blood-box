@@ -1,0 +1,360 @@
+/// Writing into an agent's private home, and deciding what may never be written there.
+/// The agent owns that home, so any folder or file in it may be a link it planted. Every step is opened
+/// without following links and the next one starts from the opened folder, so nothing lands outside.
+namespace bloodfw
+
+pub const MAX_COPY: u64 = 67108864
+
+/// Opens `rel` (like `.claude/skills`) under `priv_home`, making folders that are missing.
+fn open_private_dir(priv_home: str, rel: str) -> Option<i32> needs { std.sys.Fs, std.os.Libc } {
+    let at = match open_verified_dir_fd(priv_home) { .Ok(fd) => fd, .Err(_) => -1 }
+    if at < 0 { return .None }
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." { continue }
+        let step = "/proc/self/fd/$at/$part"
+        // It is often there already.
+        let _ = (try std.os.mkdir(step, 448u32)).is_ok()
+        let flags = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC
+        let next = if part == ".." { -1 } else { try { std.os.Libc.open(step, flags, 0u32)? } catch { std.os.Errno { .. } => -1 } }
+        std.os.close_quiet(std.os.from_raw(at))
+        if next < 0 { return .None }
+        at = next
+    }
+    .Some(at)
+}
+
+pub fn make_private_dir(priv_home: str, rel: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(fd) = open_private_dir(priv_home, rel) else { return false }
+    std.os.close_quiet(std.os.from_raw(fd))
+    true
+}
+
+/// Writes one file. A link already at that name is replaced, never followed.
+pub fn put_private(priv_home: str, rel: str, bytes: [u8], runnable: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let cut = rel.len()
+    while cut > 0 && rel.byte(cut - 1) != 47 { cut -= 1 }
+    let dir_v: view str = rel[0..cut]
+    let name_v: view str = rel[cut..rel.len()]
+    let name = name_v.to_owned()
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let .Some(dir) = open_private_dir(priv_home, dir_v.to_owned()) else { return false }
+    defer std.os.close_quiet(std.os.from_raw(dir))
+    let path = "/proc/self/fd/$dir/$name"
+    if (try std.sys.Fs.write_atomic(path, bytes)).is_err() { return false }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try { std.os.Libc.open(path, flags, 0u32)? } catch { std.os.Errno { .. } => return false }
+    let ok = (try std.os.fchmod(fd, if runnable { 448u32 } else { 384u32 })).is_ok()
+    std.os.close_quiet(std.os.from_raw(fd))
+    ok
+}
+
+/// Reads a file of the private home without following a link. None when it is not there or is not a plain file.
+pub fn read_private(priv_home: str, rel: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let cut = rel.len()
+    while cut > 0 && rel.byte(cut - 1) != 47 { cut -= 1 }
+    let dir_v: view str = rel[0..cut]
+    let name: view str = rel[cut..rel.len()]
+    let .Some(dir) = open_private_dir(priv_home, dir_v.to_owned()) else { return .None }
+    defer std.os.close_quiet(std.os.from_raw(dir))
+    let got = (try std.sys.Fs.read_regular_bounded_nofollow("/proc/self/fd/$dir/$name", MAX_COPY)).ok()
+    match got { .Some(b) => (try b.to_str()).ok(), .None => .None }
+}
+
+// ---------- what may not be copied ----------
+
+/// True when `prefix` is followed by at least 8 characters a token is made of.
+fn holds_token(text: str, prefix: str) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let at = text.find_from(prefix, pos) catch { NotFound => return false }
+        let i = at + prefix.len()
+        let start = i
+        while i < text.len() {
+            let c = text.byte(i)
+            if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == 45 || c == 95) { break }
+            i += 1
+        }
+        if i - start >= 8 { return true }
+        pos = at + prefix.len()
+    }
+    false
+}
+
+/// Tokens and keys that are recognisable anywhere, whatever the file is.
+pub fn plain_secret_reasons(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // Written in halves, so that this file does not look like it holds a token.
+    let halves: Vec<(str, str)> = [("sk-", "ant-"), ("sk-", "proj-"), ("gh", "p_"), ("gh", "o_"), ("gh", "s_"), ("gh", "u_"), ("github", "_pat_"), ("gl", "pat-"), ("xo", "xb-"), ("xo", "xp-"), ("AI", "za"), ("AK", "IA")]
+    for (a, b) in halves {
+        if holds_token(text, "$a$b") { out.push("inline API token"); break }
+    }
+    if text.contains("PRIVATE KEY-----") { out.push("inline private key") }
+    out
+}
+
+/// Option names that take a secret, and a login written into a header.
+fn secret_words(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("--api-key") || low.contains("--token") || low.contains("--password") || low.contains("--secret") || low.contains("bearer ")
+}
+
+fn is_blank(b: u8) -> bool { b == 32 || b == 9 || b == 13 }
+
+/// Every `key = value` in TOML whose name says it is a secret: in plain tables, inline tables and dotted keys,
+/// and every value in a table with such a name. Strings and comments are skipped over.
+pub fn toml_secret_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    let line_start = true
+    let secret_table = false
+    while i < n {
+        let c = text.byte(i)
+        if c == 10 { line_start = true; i += 1; continue }
+        if is_blank(c) { i += 1; continue }
+        if c == 35 { while i < n && text.byte(i) != 10 { i += 1 }; continue }
+        if line_start && c == 91 {
+            // Screen all table components, including quoted names and parent tables.
+            let j = i
+            while j < n && text.byte(j) != 10 && text.byte(j) != 35 { j += 1 }
+            let head_v: view str = text[i..j]
+            let head = head_v.to_owned().replace("[", "").replace("]", "").replace("\"", "").replace("'", "")
+            secret_table = false
+            for part in head.split(".") {
+                if !part.contains("/") && is_secret_key_name(part.trim()) { secret_table = true }
+            }
+            while j < n && text.byte(j) != 10 { j += 1 }
+            i = j
+            continue
+        }
+        line_start = false
+        if c == 34 || c == 39 {
+            let triple = i + 2 < n && text.byte(i + 1) == c && text.byte(i + 2) == c
+            i += if triple { 3u64 } else { 1u64 }
+            while i < n {
+                if c == 34 && text.byte(i) == 92 { i += 2; continue }
+                if triple { if text.byte(i) == c && i + 2 < n && text.byte(i + 1) == c && text.byte(i + 2) == c { i += 3; break } }
+                else if text.byte(i) == c || text.byte(i) == 10 { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if c == 61 {
+            let k = i
+            while k > 0 {
+                let b = text.byte(k - 1)
+                if b == 10 || b == 44 || b == 123 || b == 91 { break }
+                k -= 1
+            }
+            let key_v: view str = text[k..i]
+            let key = key_v.to_owned().trim().replace("\"", "").replace("'", "")
+            let v = i + 1
+            while v < n && is_blank(text.byte(v)) { v += 1 }
+            let e = v
+            while e < n && text.byte(e) != 10 && text.byte(e) != 44 && text.byte(e) != 125 && text.byte(e) != 35 { e += 1 }
+            let val_v: view str = text[v..e]
+            if (secret_table || is_secret_key_name(key)) && !is_empty_setting_value(val_v.to_owned()) {
+                let tag = "key '$key'"
+                if !out.contains(tag) { out.push(tag) }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// `key: value` and `key = value` lines (YAML, INI and the like).
+fn line_secret_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        // A group name can mark every child as sensitive, including
+        // otherwise innocuous names. Skip the whole file in that case.
+        if line.starts_with("[") && is_secret_key_name(line) { return ["sensitive section"] }
+        let cut: u64 = 0
+        while cut < line.len() && line.byte(cut) != 58 && line.byte(cut) != 61 { cut += 1 }
+        if cut >= line.len() { continue }
+        let k: view str = line[0..cut]
+        let v: view str = line[cut + 1..line.len()]
+        let key = k.to_owned().trim().replace("\"", "").replace("'", "")
+        if is_secret_key_name(key) && (line.byte(cut) == 58 || !is_empty_setting_value(v.to_owned())) {
+            let tag = "key '$key'"
+            if !out.contains(tag) { out.push(tag) }
+        }
+    }
+    out
+}
+
+/// Why a file with this name and text must stay out, or nothing. Names, never values.
+pub fn file_secret_reasons(name: str, text: str) -> Vec<str> {
+    let low = ascii_lower(name)
+    if low.ends_with(".json") || low.ends_with(".jsonc") || low.ends_with(".json5") { return find_secret_reasons(text, true) }
+    if low.ends_with(".toml") {
+        // A skill may contain a settings file. Decline syntax the simple scanner cannot classify.
+        if text.contains("\\") || text.contains(",") || text.contains("#") || text.contains("/") {
+            return ["complex TOML settings"]
+        }
+        return find_secret_reasons(text, false)
+    }
+    let out = plain_secret_reasons(text)
+    if low.ends_with(".yaml") || low.ends_with(".yml") || low.ends_with(".ini") || low.ends_with(".cfg") || low.ends_with(".conf") || low.ends_with(".properties") {
+        for r in line_secret_keys(text) { out.push(r.clone()) }
+        if has_url_with_login(text) { out.push("URL with embedded login") }
+        if secret_words(text) { out.push("login option or header") }
+    }
+    out
+}
+
+/// Copies one file after looking inside it. "" when copied, else why not.
+pub fn copy_checked(src: str, priv_home: str, rel: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(src))? } catch { std.sys.IoError { .. } => return "unreadable" }
+    if st.len > MAX_COPY { return "too large to check" }
+    let raw = try { std.sys.Fs.read_regular_bounded(src, MAX_COPY)? } catch { std.sys.IoError { .. } => return "unreadable" }
+    let why = file_secret_reasons(path_basename(src), std.text.from_utf8_lossy(raw.view_of()))
+    if why.len() > 0 { return "secret-looking: ${std.text.join(why, ", ")}" }
+    if put_private(priv_home, rel, raw.view_of(), st.mode & 64u16 != 0u16) { "" } else { "could not write it; is there a link in the private home?" }
+}
+
+// ---------- the firewall's own tools ----------
+
+fn json_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub const MCP_NAME: str = "blood-firewall"
+pub const MCP_IN_BOX: str = "/opt/bloodfw/bloodfw-mcp"
+
+/// Never import or rewrite Codex settings. Create only the known firewall entry.
+fn codex_config(runtime_dir: str) -> str {
+    "[mcp_servers.$MCP_NAME]\ncommand = \"$MCP_IN_BOX\"\nargs = []\nenv = { BLOODFW_APP = \"codex\", XDG_RUNTIME_DIR = ${json_text(runtime_dir)} }\n"
+}
+
+fn setup_codex(priv_home: str, runtime_dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(dir) = open_private_dir(priv_home, ".codex") else { say("Firewall tools not added: cannot open private Codex folder."); return }
+    defer std.os.close_quiet(std.os.from_raw(dir))
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let raw = try { std.os.Libc.open("/proc/self/fd/$dir/config.toml", flags, 384u32)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { say("Private Codex config.toml already exists. Left unchanged. If tools are missing, add blood-firewall with command $MCP_IN_BOX in Codex.") }
+            else { say("Firewall tools not added: cannot create private Codex settings.") }
+            return
+        }
+    }
+    let fd = std.os.from_raw(raw)
+    defer std.os.close_quiet(fd)
+    let bytes = std.bytes.of_str(codex_config(runtime_dir))
+    if (try std.os.write_all(fd, bytes.view_of())).is_err() {
+        say("Could not finish writing private Codex config.toml. Check it before starting Codex.")
+        return
+    }
+    say("Added the read-only firewall tools to codex's private home.")
+}
+
+/// Claude's own file with our entry in it, or None when the file is not something we can add to safely.
+pub fn claude_with_mcp(text: str, runtime_dir: str) -> Option<str> {
+    let entry = "${json_text(MCP_NAME)}:{\"type\":\"stdio\",\"command\":\"$MCP_IN_BOX\",\"args\":[],\"env\":{\"BLOODFW_APP\":\"claude\",\"XDG_RUNTIME_DIR\":${json_text(runtime_dir)}}}"
+    if text.trim().is_empty() { return .Some("{\"mcpServers\":{$entry}}\n") }
+    let raw = std.bytes.of_str(text)
+    let root = try { std.json.decode_value_bytes(raw.view_of(), 64)? } catch { std.json.Bad { .. } => return .None }
+    let servers = (try root.get("mcpServers")).ok()
+    if servers is .Some(s) { if (try s.get(MCP_NAME)).is_ok() { return .Some(text.clone()) } }
+    // Where to put it: after the `{` of the outer "mcpServers", else after the first `{`.
+    let depth: u64 = 0
+    let at: u64 = 0
+    let found = false
+    let i: u64 = 0
+    let n = text.len()
+    while i < n && !found {
+        let c = text.byte(i)
+        if c == 34 {
+            let start = i + 1
+            i += 1
+            while i < n && text.byte(i) != 34 { i += if text.byte(i) == 92 { 2u64 } else { 1u64 } }
+            if i >= n { return .None }
+            let word: view str = text[start..i]
+            i += 1
+            if depth == 1 && word == "mcpServers" {
+                while i < n && (is_blank(text.byte(i)) || text.byte(i) == 10) { i += 1 }
+                if i < n && text.byte(i) == 58 {
+                    i += 1
+                    while i < n && (is_blank(text.byte(i)) || text.byte(i) == 10) { i += 1 }
+                    if i >= n || text.byte(i) != 123 { return .None }
+                    at = i + 1
+                    found = true
+                }
+            }
+            continue
+        }
+        if c == 123 || c == 91 { depth += 1; if depth == 1 { at = i + 1 } }
+        if c == 125 || c == 93 { if depth == 0 { return .None }; depth -= 1 }
+        i += 1
+    }
+    let j = at
+    while j < n && (is_blank(text.byte(j)) || text.byte(j) == 10) { j += 1 }
+    let comma = if j < n && text.byte(j) == 125 { "" } else { "," }
+    let a: view str = text[0..at]
+    let b: view str = text[at..n]
+    let mid = if found { entry } else { "\"mcpServers\":{$entry}" }
+    let out = "$a$mid$comma$b"
+    // Only a file that still reads as JSON, with our entry in it, is written.
+    let again = std.bytes.of_str(out)
+    let check = try { std.json.decode_value_bytes(again.view_of(), 64)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(s2) = (try check.get("mcpServers")).ok() else { return .None }
+    if (try s2.get(MCP_NAME)).is_ok() { .Some(out) } else { .None }
+}
+
+/// Gives the boxed agent the read-only firewall tools. Says what happened.
+pub fn add_firewall_tools(app: str, priv_home: str, runtime_dir: str) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    if app == "codex" { setup_codex(priv_home, runtime_dir); return }
+    if app != "claude" { return }
+    let rel = ".claude.json"
+    let full = "$priv_home/$rel"
+    let there = std.sys.Fs.exists(full) ?? true
+    let old = read_private(priv_home, rel)
+    if there && old.is_none() { say("Firewall tools not added: cannot read $full."); return }
+    let text = old ?? ""
+    let next = claude_with_mcp(text, runtime_dir)
+    let .Some(new) = next else { say("Firewall tools not added: $full is not written in a way setup can add to safely."); return }
+    if new == text { return }
+    if put_private(priv_home, rel, std.bytes.of_str(new).view_of(), false) { say("Added the read-only firewall tools to $app's private home.") }
+    else { say("Firewall tools not added: could not write $full.") }
+}
+
+test "secrets are found in nested and inline TOML, not in harmless names" {
+    assert toml_secret_keys("[mcp_servers.x]\nenv = { API_TOKEN = \"abc\" }\n").len() == 1
+    assert toml_secret_keys("[mcp_servers.x.env]\nAPI_TOKEN = \"abc\"\n").len() == 1
+    assert toml_secret_keys("a.b.password = \"x\"\n").len() == 1
+    assert toml_secret_keys("[x.secrets]\nfirst = \"x\"\n").len() == 1
+    assert toml_secret_keys("list = [ { \"client_secret\" = 'x' } ]\n").len() == 1
+    assert toml_secret_keys("model = \"token = x\" # token = y\n[projects.\"/home/demo/keys\"]\ntrust = \"yes\"\n").len() == 0
+    assert toml_secret_keys("API_TOKEN = \"\"\n").len() == 0
+    assert !is_secret_key_name("author") && !is_secret_key_name("keywords") && !is_secret_key_name("keyboard")
+    assert is_secret_key_name("Authorization") && is_secret_key_name("api_key") && is_secret_key_name("authToken")
+}
+
+test "secrets are found by file kind, and plain writing is left alone" {
+    assert file_secret_reasons("settings.json", "{\"env\":{\"API_TOKEN\":\"x\"}}").len() == 1
+    assert file_secret_reasons("settings.json", "{\"tokens\":{\"a\":\"x\"}}").len() == 1
+    assert file_secret_reasons("a.yaml", "db:\n  password: hunter\n").len() == 1
+    assert file_secret_reasons("SKILL.md", "Set the API token: ask the user for it.").len() == 0
+    let key = "sk-"; key.push("ant-0123456789abcdef")
+    assert file_secret_reasons("SKILL.md", "use $key").len() == 1
+    assert file_secret_reasons("SKILL.md", "keys start with sk-").len() == 0
+    assert file_secret_reasons("package.json", "{\"author\":\"demo\",\"keywords\":[\"a\"]}").len() == 0
+}
+
+test "the firewall tools are added once and keep what was there" {
+    let c = codex_config("/run/user/1000")
+    assert c.starts_with("[mcp_servers.blood-firewall]") && c.contains(MCP_IN_BOX)
+    assert c == codex_config("/run/user/1000")
+    let fresh = claude_with_mcp("", "/run/user/1000") ?? ""
+    assert claude_with_mcp(fresh, "/run/user/1000") == .Some(fresh.clone())
+    let old = claude_with_mcp("{\"projects\":{\"/p\":{\"mcpServers\":{}}},\"n\":1}", "/r") ?? ""
+    assert old.starts_with("{\"mcpServers\":{\"blood-firewall\"") && old.ends_with(",\"projects\":{\"/p\":{\"mcpServers\":{}}},\"n\":1}")
+    let has = claude_with_mcp("{\"a\":1, \"mcpServers\" : { \"x\":{} }}", "/r") ?? ""
+    assert has.starts_with("{\"a\":1, \"mcpServers\" : {\"blood-firewall\"") && has.ends_with(", \"x\":{} }}")
+    assert claude_with_mcp("not json", "/r").is_none()
+}

@@ -1,0 +1,52 @@
+/// Finding, reading and drawing the app logos.
+namespace fwgui
+
+fn initials(app: str) -> str {
+    if app.len() == 0 { return "?" }
+    let c = app.byte(0)
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+    b.to_str() ?? "?"
+}
+
+pub fn logo_names() -> Vec<str> { ["blood-firewall", "claude", "codex", "gemini", "cursor-agent", "grok"] }
+
+fn logo_of(s: Gui, name: str) -> Option<ui.ImageId> {
+    for l in s.logos { if l.name == name { return .Some(l.id) } }
+    .None
+}
+
+/// The app's logo tile, or a lettered tile when no logo file was found.
+fn app_icon(s: Gui, mut v: ui.View<Msg>, key: str, app: str, size: f32) {
+    match logo_of(s, app) {
+        .Some(id) => v.image(key, ui.Size.new(size, size), id),
+        .None => ui.kit.avatar_initials(mut v, key, initials(app), size, pal(s).control, pal(s).bg, .Rounded),
+    }
+}
+
+/// Where the logo PNGs live: $BLOODFW_ASSETS, the package, ~/.local/share, or the repo next to bin/.
+pub fn find_assets() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let exe = std.sys.Process.self_path() ?? ""
+    let repo = "${std.path.parent(std.path.parent(exe) ?? "") ?? ""}/app/logos"
+    let tries: Vec<str> = [std.sys.Env.var("BLOODFW_ASSETS") ?? "", "/usr/share/blood-security-box/logos", "$home/.local/share/blood-security-box/logos", repo]
+    for t in tries { if !t.is_empty() && (std.sys.Fs.exists("$t/claude.png") ?? false) { return t.clone() } }
+    ""
+}
+
+pub struct Pic { pub name: str, pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+/// Read and decode every logo PNG (RGBA). Missing or broken files are skipped.
+pub fn read_logos(dir: str) -> Vec<Pic> needs { std.sys.Fs } {
+    let out: Vec<Pic> = []
+    if dir.is_empty() { return out }
+    for n in logo_names() {
+        let empty: Vec<u8> = []
+        let bytes = std.sys.Fs.read("$dir/$n.png") ?? empty
+        if bytes.len() == 0 { continue }
+        let img = try { image.decode(bytes.view_of(), image.Caps.default())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { continue } }
+        if img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 { continue }
+        out.push(Pic { name: n.clone(), w: img.w.to_u64(), h: img.h.to_u64(), rgba: img.pixels })
+    }
+    out
+}

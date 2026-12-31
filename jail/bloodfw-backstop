@@ -1,0 +1,15 @@
+#!/bin/sh
+# NOT SHIPPED. Do not install or run: the root part trusts output from a user's program and is not safe yet.
+# Blood Security Box backstop (root). Generates as the user, checks it only touches table inet bloodfw, applies.
+set -e
+U="${1:?usage: bloodfw-backstop USER}"
+BFW=$(command -v bloodfw || true); [ -x /home/$U/.local/bin/bloodfw ] && BFW=/home/$U/.local/bin/bloodfw
+[ -n "$BFW" ] || { echo "bloodfw-backstop: bloodfw not found" >&2; exit 1; }
+OUT=/run/bloodfw-backstop-$U.nft
+runuser -u $U -- env BLOODFW_RULES=/home/$U/.config/bloodfw/rules "$BFW" backstop > $OUT.tmp
+if grep -E '(^|[^a-z])(table|flush|delete|add|insert)\b' $OUT.tmp | grep -v -E '^(table inet bloodfw( \{\}| \{)?|delete table inet bloodfw)$' | grep -q .; then
+  echo "bloodfw-backstop: refusing: script touches something other than table inet bloodfw" >&2; exit 1
+fi
+nft -c -f $OUT.tmp
+mv $OUT.tmp $OUT
+nft -f $OUT

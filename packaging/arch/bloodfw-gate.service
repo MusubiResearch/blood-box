@@ -1,0 +1,14 @@
+# systemd user unit (package). Turned on per user by bloodfw-setup.
+[Unit]
+Description=Blood Firewall gate (Blood Security Box)
+Wants=bloodfw-login.service
+
+[Service]
+ExecStart=/usr/lib/blood-security-box/bin/bloodfw-gate %h/.config/bloodfw/rules claude=unix:%t/bloodfw/claude.sock codex=unix:%t/bloodfw/codex.sock gemini=unix:%t/bloodfw/gemini.sock cursor-agent=unix:%t/bloodfw/cursor-agent.sock grok=unix:%t/bloodfw/grok.sock
+ExecStartPre=/usr/bin/mkdir -p %t/bloodfw %h/.local/state/bloodfw
+StandardOutput=append:%h/.local/state/bloodfw/gate.jsonl
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target

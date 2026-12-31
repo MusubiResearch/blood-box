@@ -1,0 +1,292 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lockup-on-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/logo/lockup-on-light.svg">
+  <img alt="Blood Box" src="docs/logo/lockup-on-dark.svg" width="320">
+</picture>
+
+# Blood Box
+
+**Local-first Linux containment, network firewall, and credential doors for AI coding agents.**
+
+*AI agents keep their internet. Trackers, private networks, and host credentials stay out.*
+
+[![Version](https://img.shields.io/badge/version-0.8.0-b91c1c?style=flat-square)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-222222?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux%20(Omarchy%20%2F%20Arch)-1793d1?style=flat-square)](#install)
+[![Language](https://img.shields.io/badge/written%20in-Blood%200.0.26-881337?style=flat-square)](https://blood-lang.org)
+
+[Overview](#overview) • [Architecture](#architecture) • [Quickstart](#install) • [CLI & Rules](#usage) • [Key Door & Devices](#github-logins-key-door) • [Benchmarks](#benchmarks) • [Security Model](#security-model--limits)
+
+</div>
+
+---
+
+<p align="center">
+  <img src="docs/screenshot.png" alt="Blood Box — Blood Firewall native window showing Filtering on, blocked telemetry, and per-app Shield modes" width="860">
+</p>
+
+> **Early software.** Written in [Blood](https://blood-lang.org) 0.0.26 (pre-alpha). Blood Box is a local-first privacy and containment layer that keeps agents from phoning home or wandering across your filesystem and network. It is not a hardened VM boundary against hostile kernel exploits.
+
+---
+
+## Overview
+
+**Blood Box** by **Musubi Research** gives every AI coding agent (Claude Code, Codex, Gemini CLI, Cursor, Grok, and custom CLIs) its own isolated Linux environment—no Docker daemon or container images required.
+
+| Component | Role |
+|---|---|
+| **Blood Box** | Bubblewrap + Landlock isolation with a persistent private home per agent, explicit project folder approvals, and stripped environment variables. |
+| **Blood Firewall** | ~4 MB CONNECT proxy gate that inspects every resolved IP and TLS ClientHello SNI, blocks telemetry and private LAN/Tailscale addresses, and fails closed. |
+| **Device Access** | Per-app SSH & Tailscale allowlisting with pinned IPs, filtered `known_hosts`, and zero private-key exposure inside the box. |
+| **Key Door** | Brokered GitHub HTTPS login outside the box—agents can fetch/push only to scoped repositories without ever seeing your `gh` token. |
+| **Native Window & MCP** | Optional native `bloodfw-gui` desktop app (Wayland/wgpu) and read-only `bloodfw-mcp` server so agents can inspect status without changing rules. |
+
+### Firewall Modes
+
+| Mode | What the agent can reach |
+|---|---|
+| **Shield** *(default)* | The public internet, minus known trackers and all private/LAN/Tailscale addresses |
+| **Strict** | Only hosts you explicitly allow (`deny` still wins; private addresses stay closed) |
+| **Offline** | Nothing (switching to Offline terminates open connections within 2 seconds) |
+| **Off** | Everything, including private and denied addresses (firewall off for that app) |
+
+---
+
+## Architecture
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│  Agent Box (Bubblewrap + Landlock + Private Home + Approved Projects)│
+│  No DNS · No UDP · No direct internet · No host ~/.ssh or ~/.config  │
+└───────────────────┬───────────────────────────────┬──────────────────┘
+                    │ per-app Unix socket           │ loopback :18081
+                    ▼                               ▼
+┌────────────────────────────────────┐   ┌─────────────────────────────┐
+│  Blood Firewall Gate (~4 MB)       │   │  Key Door (bloodfw-login)   │
+│  • Verifies resolved IP & TLS SNI  │   │  • Uses host `gh` outside   │
+│  • Blocks telemetry & private IPs  │   │  • Enforces repo scopes     │
+│  • Model-checked reload & policy   │   │  • Never leaks credentials  │
+│  • Fails closed if gate stops      │   └──────────────┬──────────────┘
+└───────────────────┬────────────────┘                  │
+                    │                                   │
+                    ▼                                   ▼
+     Public APIs / Approved SSH Devices       Scoped GitHub HTTPS
+```
+
+### Key Guarantees
+- **Fails closed:** If the gate stops or a required sandbox limit cannot be applied, boxed apps are offline or refuse to start—never open.
+- **Honest status:** The gate publishes live state once per second (`$XDG_RUNTIME_DIR/bloodfw/state.json`). `bloodfw status`, `bloodfw-gui`, and `bloodfw-mcp` all read from the same source of truth.
+- **Formally checked policy:** The rules engine and crash/reload behavior are model-checked with Blood's `verify`, backed by conformance tests, end-to-end sealed-box tests, and 62 planted-bug checks.
+
+---
+
+## Benchmarks
+
+Measured on one Arch/Omarchy machine (2026-12-29):
+
+| Metric | Result | Details |
+|---|---|---|
+| **Large download (25 MB)** | **96% of direct** | 14 interleaved runs ([BENCH-2026-12-29.md](docs/BENCH-2026-12-29.md)) |
+| **Small API requests (30x)** | **~100% of direct** | 6 interleaved runs ([BENCH-2026-12-29.md](docs/BENCH-2026-12-29.md)) |
+| **Telemetry blocking (Codex)** | **8 / 8 blocked** | Blocked Statsig (`ab.chatgpt.com`) while Codex kept working ([BLOCKING-2026-12-29.md](docs/BLOCKING-2026-12-29.md)) |
+| **Gate memory footprint** | **~4 MB** | Native Blood binary |
+
+*Not yet benchmarked: Cursor, VS Code, Gemini CLI.*
+
+---
+
+## Install
+
+### Requirements
+- **Omarchy** or another Arch-based Linux distribution on `x86_64` with `systemd`.
+- Build tools:
+  ```bash
+  sudo pacman -S --needed base-devel clang git bubblewrap python
+  ```
+- **Blood 0.0.26** on `PATH` ([blood-lang.org](https://blood-lang.org)) and **Clang 23** (set `BLOOD_CC=/path/to/clang` if needed).
+- *(Optional, for `bloodfw-gui` only)*: [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) headers in `/usr/local/include/webgpu` and `libwgpu_native.so` in `/usr/local/lib`, on Wayland.
+
+### Build & Setup
+```bash
+git clone https://github.com/MusubiResearch/blood-box.git
+cd blood-box/packaging/arch
+
+makepkg -si                       # gate, CLI, login door, and MCP
+# BLOODFW_WINDOW=1 makepkg -si    # use this instead to also build bloodfw-gui
+
+bloodfw-setup                     # run as your own user, not root
+bloodfw-setup --t3 --mcp          # optional: wire T3 Code (close it first) and read-only MCP
+```
+
+Binaries install under `/usr/lib/blood-security-box` (owned by root). Your rules and state live in your real home (`~/.config/bloodfw/rules`, `~/.local/state/bloodfw`), which boxed agents cannot see or modify.
+
+### First Use
+Open a new terminal, initialize private homes, approve a project folder, and launch:
+
+```bash
+bloodfw box-setup claude               # creates private home; asks before copying safe settings/tools
+bloodfw box-setup codex
+bloodfw allow-project claude ~/myproj  # approve a project folder
+command -v claude                      # /usr/lib/blood-security-box/wrap/claude
+claude                                 # starts boxed; log in once inside
+bloodfw status                         # inspect modes, allowed, and blocked counts
+```
+
+---
+
+## Usage
+
+### Common Commands
+```bash
+bloodfw status                          # modes and allowed/blocked counts
+bloodfw mode codex strict               # shield | strict | offline | off
+bloodfw box-setup claude                # create private home & copy safe settings/tools
+bloodfw projects                        # list approved project folders
+bloodfw allow-project claude ~/myproj   # approve a project folder
+bloodfw remove-project claude ~/myproj  # revoke a project folder
+bloodfw devices                         # list Tailscale devices and allowed agents
+bloodfw allow-device claude devbox      # allow SSH to devbox (pinned IP)
+bloodfw remove-device claude devbox     # revoke SSH access to devbox
+bloodfw allow-login codex github.com repo:OWNER/PROJECT   # scoped GitHub HTTPS access
+bloodfw remove-login codex github.com repo:OWNER/PROJECT  # revoke GitHub HTTPS access
+bloodfw run claude                      # run any command inside the box
+bloodfw-gui                             # launch native window (if built)
+```
+
+### Rules (`~/.config/bloodfw/rules`)
+```text
+mode * shield
+allow claude api.anthropic.com
+# Open one port on a bare IP (private or public)
+allow claude 192.168.1.50 8080
+# Approved Tailscale device (SSH only, pinned IP)
+device claude devbox.tail-example.ts.net 100.64.0.9
+# Manual SSH rules (port 22)
+ssh claude nas.tail-example.ts.net 100.64.0.10
+ssh claude github.com
+# Deny trackers
+deny * metrics.cursor.sh
+deny codex ab.chatgpt.com
+# Allow loopback port on this machine
+local claude 3773
+```
+
+Every deny rule in `rules/default.rules` cites a public source. A rules file without any `deny` line must include `no-blocklist` (which never disables private-address protection).
+
+---
+
+## GitHub Logins (Key Door)
+
+By default, boxed agents have **no GitHub credentials**. Sign in with `gh auth login` **outside** the box, then grant scoped repository access from a normal desktop terminal and restart the agent:
+
+```bash
+bloodfw allow-login codex github.com repo:OWNER/PROJECT
+bloodfw run codex git ls-remote https://github.com/OWNER/PROJECT.git
+bloodfw remove-login codex github.com repo:OWNER/PROJECT
+```
+
+- Use `'repo:OWNER/*'` for all repositories under an owner.
+- Credentials stay outside the box in `bloodfw-login.service`; the agent only sees a loopback bridge on port `18081`.
+- Accepts Git discovery, fetch, and push only (128 MiB request/response cap); refuses redirects, ambiguous paths, and unapproved repos.
+- Logs every request (time, app, host, repo, method, decision) to `~/.local/state/bloodfw/logins.log`.
+
+---
+
+## SSH & Tailscale Devices
+
+Inside the box, `ssh`, `scp`, and Git over SSH route through the firewall's door:
+- `bloodfw allow-device APP DEVICE` pins the device's Tailscale IP and opens SSH (port 22) only.
+- Each box gets a filtered, read-only `/etc/ssh/ssh_known_hosts` containing only exact public keys for that app's approved devices—no private keys, `ProxyCommand`, or forwarding rules are imported.
+- Every SSH connection must complete a valid SSH handshake (`SSH-2.0` / `SSH-1.99`). If a pinned name resolves to a different IP, the connection is refused (`device-changed`).
+- SSH to the host machine itself is always blocked in Shield and Strict modes.
+
+> **Warning:** Allowing SSH to a device lets the agent run commands on that device with your login. Blood Firewall cannot inspect traffic inside SSH.
+
+---
+
+## Security Model & Limits
+
+<details>
+<summary><strong>What the gate checks, profiles, and known limits (click to expand)</strong></summary>
+
+### Gate Inspection (Shield & Strict)
+- **TLS SNI verification:** Internet traffic must start with a valid TLS ClientHello carrying exactly one SNI matching the requested host (`sni-mismatch`, `no-sni`, `bad-tls`, `not-tls`, `hello-too-large`).
+- **Bare IPs:** Refused (`ip-needs-rule`) unless explicitly opened with `allow APP IP PORT`.
+- **Connection limits:** 15s handshake timeout, 128 open connections per app (384 total), 512 KB buffer per connection, 8 KB max `CONNECT` request.
+
+### Profiles & Environment
+- **Strict profile (`claude` and most apps):** Nested user namespaces disabled; Landlock blocks outside Unix sockets and signals. (Leave Claude Code's inner bash sandbox off inside Blood Box.)
+- **Relaxed profile (`codex` only):** Allows nested user namespaces and scope-only Landlock so Codex's own inner sandbox can start.
+- **Environment isolation:** Starts empty; forwards only terminal/locale/editor, proxy, `BLOODFW_APP`, `T3CODE_*`/`MCP_*`, and that agent's own maker API variables. Never forwards another maker's keys, `LD_*`, `DBUS_*`, `SSH_*`, `GIT_SSH_COMMAND`, or `*_CONFIG_DIR`.
+- **Bypass:** `BLOODFW_BYPASS=1 <agent>` skips the firewall from a normal host terminal only; it is stripped and ignored inside the box.
+
+### Known Limits
+- Telemetry sent to the same hostname as an allowed API cannot be split by hostname; use the app's own opt-out switch.
+- The gate inspects connection setup, not encrypted TLS/SSH payloads.
+- DNS lookups and connects run sequentially in one loop (up to 5s per address).
+- The experimental `bloodfw backstop` nftables output is not installed and should not be loaded.
+- Linux only (tested on Omarchy / Arch with Wayland).
+
+</details>
+
+<details>
+<summary><strong>Update, rollback, and uninstall instructions</strong></summary>
+
+### Update
+```bash
+cp packaging/arch/blood-security-box-*.pkg.tar.zst ~/   # keep rollback copy
+cd packaging/arch && makepkg -sif                       # add BLOODFW_WINDOW=1 if using GUI
+bloodfw-setup --restart
+```
+
+### Rollback
+```bash
+sudo pacman -U ~/blood-security-box-0.7.0-1-x86_64.pkg.tar.zst
+bloodfw-setup --restart
+```
+
+### Remove
+```bash
+bloodfw-setup --undo
+sudo pacman -R blood-security-box
+```
+Your rules (`~/.config/bloodfw/rules`), logs (`~/.local/state/bloodfw`), and backups are preserved.
+
+</details>
+
+---
+
+## Build & Test From Source
+
+```bash
+blood check
+blood test                          # rules, wire parsing, model checks, conformance, MCP, window
+scripts/build.sh build              # builds all four binaries into ./build
+tests/suite.py --bin build          # end-to-end tests in a sealed box
+tests/install_test.py --bin build   # install, update, and remove checks
+tests/planted.py                    # 62 planted-bug checks
+scripts/check-all.sh                # full release gate
+```
+
+### Repository Layout
+
+| Directory | Purpose |
+|---|---|
+| `policy/` | Rules engine, TLS ClientHello parser, formal proofs |
+| `gate/` | Network proxy gate |
+| `cli/` | `bloodfw` CLI (`status`, `mode`, `devices`, `allow-login`, `run`) |
+| `gui/` | Native Wayland/wgpu desktop window |
+| `mcp/` | Read-only MCP server for agents |
+| `jail/` | Agent wrappers and compiler wrapper |
+| `app/`, `packaging/` | Desktop entry, icons, `bloodfw-setup`, systemd units, Arch PKGBUILD |
+| `rules/` | Default telemetry blocklist with cited sources |
+| `tests/` | Sealed-box E2E suite, install checks, planted-bug suite |
+| `docs/`, `scripts/` | Architecture, logos, screenshots, benchmarks, build scripts |
+
+---
+
+## License
+
+MIT — the same license as the Blood language. See [LICENSE](LICENSE).

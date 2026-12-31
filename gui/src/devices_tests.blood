@@ -1,0 +1,473 @@
+namespace fwgui
+
+const TAIL: str = """
+{ "BackendState": "Running",
+  "Self": { "HostName": "desk", "DNSName": "desk.tail-example.ts.net.", "TailscaleIPs": ["100.64.0.1"], "Online": true },
+  "Peer": {
+    "nodekey:SECRET": { "HostName": "devbox", "DNSName": "devbox.tail-example.ts.net.", "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"], "Online": true, "PublicKey": "nodekey:SECRET" },
+    "nodekey:SECRET3": { "HostName": "nas", "DNSName": "nas.tail-example.ts.net.", "TailscaleIPs": ["100.64.0.10"], "Online": false }
+  },
+  "User": { "9": { "LoginName": "secret@example.com" } } }
+"""
+const DEVBOX: str = "devbox.tail-example.ts.net"
+
+/// The window on Devices, with the made-up answer already in.
+fn dev_gui(rules: str) -> Gui needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    seed()?
+    std.sys.write_text("/r", rules)?
+    let g = open_gui()
+    on_msg(mut g, .Nav { page: PAGE_DEVICES })
+    assert g.ask == .Asking
+    answered(mut g, read_answer(TAIL))
+    g
+}
+fn open_dev(mut g: Gui, key: str) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(ix) = dev_of(g, key) else { assert false; return }
+    on_msg(mut g, .OpenDev { ix })
+    assert g.page == PAGE_DEVICE
+}
+fn view(g: Gui, w: f32, h: f32) -> str {
+    let m = sim(w, h)
+    frame(mut m, g)
+    shown_text(m)
+}
+fn text_of(path: str) -> str needs { std.sys.Fs } { read_text(path) ?? "" }
+const CLAUDE: u64 = 0
+const CODEX: u64 = 1
+
+test "devices: the list shows name, address, state and who may enter, and nothing private" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}device claude $DEVBOX 100.64.0.9\n")?
+        assert g.devs.len() == 3 && g.ask == .Ready
+        let t = view(g, 940.0, 720.0)
+        assert t.contains("devbox") && t.contains("100.64.0.9 · Claude Code") && t.contains("Online")
+        assert t.contains("nas") && t.contains("100.64.0.10 · No agent may enter") && t.contains("Offline")
+        assert !t.contains("SECRET") && !t.contains("secret@")
+    }
+}
+test "devices: every reason Tailscale gives no list has its own words and a next step" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}device claude $DEVBOX 100.64.0.9\n")?
+        let kinds: Vec<Ask> = [.NotInstalled, .NotRunning, .TooSlow, .BadOutput]
+        let heads: Vec<str> = ["Tailscale is not installed", "Tailscale is not running", "Tailscale did not answer in time", "Tailscale gave an answer that cannot be read"]
+        for i in 0..4 {
+            answered(mut g, no_list(kinds[i]))
+            let t = view(g, 480.0, 560.0)
+            assert t.contains(heads[i]) && t.contains("Next: ") && t.contains("Refresh")
+            // Saved devices stay in the list, without a claim about Tailscale.
+            assert g.devs.len() == 1 && t.contains("Not checked") && !t.contains("Not in Tailscale")
+        }
+        assert read_answer("not json").ask == .BadOutput
+        assert read_answer("{\"BackendState\":\"Stopped\"}").ask == .NotRunning
+        assert read_answer("{}").ask == .Ready
+        answered(mut g, read_answer("{}"))
+        std.sys.write_text("/r", RULES)?
+        reload(mut g)
+        assert view(g, 480.0, 560.0).contains("No devices yet")
+    }
+}
+fn shell_cmd(script: str) -> std.sys.Command {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", script.clone()]
+    c
+}
+test "devices: asking never waits, stops a program that is too slow, and tells failures apart" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        match start_ask(std.sys.command("/nonexistent/tailscale"), ASK_NS) {
+            .Err(a) => { assert a == .NotInstalled }
+            .Ok(p) => { end_ask(move p); assert false }
+        }
+        let scripts: Vec<str> = ["exec sleep 30", "exit 1", "echo junk", "echo '{\"Peer\":{}}'"]
+        let want: Vec<Ask> = [.TooSlow, .NotRunning, .BadOutput, .Ready]
+        for i in 0..4 {
+            let started = std.sys.Clock.now()
+            match start_ask(shell_cmd(scripts[i]), if i == 0 { 200000000 } else { 5000000000 }) {
+                .Err(_) => { assert false }
+                .Ok(p) => {
+                    let got: Option<Ask> = .None
+                    let longest: u64 = 0
+                    while got.is_none() {
+                        let t0 = std.sys.Clock.now()
+                        if look(mut p) is .Some(a) { got = .Some(a.ask) }
+                        let took = std.sys.Clock.now() - t0
+                        if took > longest { longest = took }
+                    }
+                    end_ask(move p)
+                    assert got == .Some(want[i])
+                    // One look is far shorter than anyone would notice.
+                    assert longest < 100000000
+                }
+            }
+            assert std.sys.Clock.now() - started < 4000000000
+        }
+    }
+}
+test "devices: asked when the page opens and on Refresh, not every second" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui(RULES)?
+        for _ in 0..3 { on_msg(mut g, .Tick); assert g.ask == .Ready }
+        on_msg(mut g, .Refresh)
+        assert g.ask == .Asking && g.devs.len() == 3
+        assert view(g, 940.0, 720.0).contains("Asking Tailscale")
+    }
+}
+test "devices: unusable rules show Unknown and allow no change" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui(RULES)?
+        let junk: [u8; 3] = [255, 254, 10]
+        for i in 0..3 {
+            if i == 0 { std.sys.Fs.write_atomic("/r", junk)? } else if i == 1 { std.sys.write_text("/r", "deny * a.com\nnonsense\n")? } else { std.sys.Fs.remove("/r")? }
+            reload(mut g)
+            g.page = PAGE_DEVICES
+            assert view(g, 480.0, 560.0).contains("Agents: unknown") && view(g, 480.0, 560.0).contains("Access cannot be shown or changed")
+            open_dev(mut g, DEVBOX)
+            let t = view(g, 480.0, 560.0)
+            assert t.contains("? Unknown") && !t.contains("No access")
+            on_msg(mut g, .Tick1 { ix: CLAUDE })
+            assert g.picks.len() == 0
+            g.picks = [Pick { app: "claude", on: true }]
+            let before = text_of("/r")
+            on_msg(mut g, .SavePicks)
+            assert text_of("/r") == before && g.note_bad && g.note.starts_with("Could not save. Nothing changed.")
+        }
+        assert !std.sys.Fs.exists("/r")?
+    }
+}
+test "devices: ticking writes nothing, the warning comes first, and saving writes once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui(RULES)?
+        std.sys.write_text("/probe", "a")?
+        std.sys.Fs.write_atomic("/probe", std.bytes.of_str("b").view_of())?
+        let p1 = at("/probe")?
+        std.sys.Fs.write_atomic("/probe", std.bytes.of_str("c").view_of())?
+        let one = at("/probe")? - p1
+        assert one > 0
+        open_dev(mut g, DEVBOX)
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        assert !shown_text(m).contains(SSH_WARNING)
+        let before = at("/r")?
+        assert click(mut m, mut g, agent_id(CLAUDE)) && click(mut m, mut g, agent_id(CODEX))
+        assert at("/r")? == before && text_of("/r") == RULES
+        assert shown_text(m).contains(SSH_WARNING) && shown_text(m).contains("Let 2 agents in")
+        std.sys.Fs.write_atomic("/probe", std.bytes.of_str("d").view_of())?
+        let mark_at = at("/probe")?
+        assert click(mut m, mut g, content_id().child("act").child("save"))
+        assert at("/r")? - mark_at == one
+        assert text_of("/r") == "${RULES}device claude $DEVBOX 100.64.0.9\ndevice codex $DEVBOX 100.64.0.9\n"
+        assert g.page == PAGE_DEVICES && !g.note_bad && g.note.starts_with("Saved. Claude Code and Codex may get into devbox.")
+        // Undo and leaving forget the ticks.
+        open_dev(mut g, DEVBOX)
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        assert !view(g, 940.0, 720.0).contains(SSH_WARNING) && view(g, 940.0, 720.0).contains("Remove Claude Code")
+        on_msg(mut g, .Back)
+        assert g.picks.len() == 0
+        let left = at("/r")?
+        on_msg(mut g, .SavePicks)
+        assert at("/r")? == left
+    }
+}
+test "devices: taking access away says open connections stay, and closes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}device claude $DEVBOX 100.64.0.9\n")?
+        open_dev(mut g, DEVBOX)
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == RULES && !g.note_bad
+        assert g.note.contains("Claude Code may no longer get into devbox. A connection that is already open stays open.")
+    }
+}
+test "devices: still open through another rule or mode Off is said, with the rule" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let hand = "ssh claude $DEVBOX 100.64.0.9"
+        let g = dev_gui("$RULES$hand\ndevice claude $DEVBOX 100.64.0.9\n")?
+        open_dev(mut g, DEVBOX)
+        assert view(g, 940.0, 720.0).contains("also by another rule")
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == "$RULES$hand\n"
+        assert g.page == PAGE_DEVICE && g.note_bad && g.note.contains("can still get into devbox because of '$hand'") && !g.note.contains("no longer")
+        let t = view(g, 940.0, 720.0)
+        assert t.contains("Gets in through another rule") && t.contains("'$hand'")
+        // A rule that names the device in its own words is found too.
+        std.sys.write_text("/r", "${RULES}ssh claude mybox 100.64.0.9\ndevice claude $DEVBOX 100.64.0.9\n")?
+        reload(mut g)
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .SavePicks)
+        assert g.note_bad && g.note.contains("ssh claude mybox 100.64.0.9")
+        // Mode Off opens every device.
+        std.sys.write_text("/r", "${RULES}mode claude off\ndevice claude $DEVBOX 100.64.0.9\n")?
+        reload(mut g)
+        assert view(g, 940.0, 720.0).contains("Gets in: its mode is Off")
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .SavePicks)
+        assert g.note_bad && g.note.contains("because its mode is Off")
+        g.page = PAGE_DEVICES
+        assert view(g, 940.0, 720.0).contains("Claude Code (mode Off)")
+    }
+}
+test "devices: an approved agent that still cannot get in is not called let in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}mode codex offline\ndeny claude 100.64.0.9\n")?
+        open_dev(mut g, DEVBOX)
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .Tick1 { ix: CODEX })
+        on_msg(mut g, .SavePicks)
+        assert !g.note.contains("may get into")
+        assert g.note.contains("Codex is approved for devbox but cannot get in yet: its mode is Offline.")
+        assert g.note.contains("Claude Code is approved for devbox but cannot get in yet: a deny rule blocks it.")
+    }
+}
+test "devices: a changed address shows old and new, and approving replaces the line once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}device claude $DEVBOX 100.64.0.5\n")?
+        assert view(g, 940.0, 720.0).contains("100.64.0.9 · ! Address changed")
+        open_dev(mut g, DEVBOX)
+        let m = sim(480.0, 560.0)
+        frame(mut m, g)
+        let t = shown_text(m)
+        assert t.contains("Address changed") && t.contains("approved at 100.64.0.5") && t.contains("now says 100.64.0.9") && t.contains(SSH_WARNING)
+        assert t.contains("Address changed, so it is closed")
+        assert text_of("/r").contains("100.64.0.5")
+        assert click(mut m, mut g, content_id().child("approve"))
+        assert text_of("/r") == "${RULES}device claude $DEVBOX 100.64.0.9\n" && !g.note_bad
+    }
+}
+test "devices: a saved device Tailscale no longer lists can be removed but not given to more agents" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}device claude old.tail-example.ts.net 100.64.0.77\ndevice codex 100.64.0.78\n")?
+        assert g.devs.len() == 5 && view(g, 940.0, 720.0).contains("Not in Tailscale")
+        open_dev(mut g, "old.tail-example.ts.net")
+        on_msg(mut g, .Tick1 { ix: CODEX })
+        assert g.picks.len() == 0
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == "${RULES}device codex 100.64.0.78\n" && !g.note_bad
+        // Also while Tailscale is not running.
+        answered(mut g, no_list(.NotRunning))
+        open_dev(mut g, "100.64.0.78")
+        on_msg(mut g, .Tick1 { ix: CODEX })
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == RULES
+    }
+}
+test "devices: inside the box the page only explains, and saves nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        assert !in_box()
+        std.sys.Env.Test.set("BLOODFW_APP", "claude")
+        assert in_box()
+        let g = dev_gui(RULES)?
+        g.boxed = true
+        on_msg(mut g, .Nav { page: PAGE_DEVICES })
+        assert g.ask != .Asking
+        let t = view(g, 480.0, 560.0)
+        assert t.contains("Devices are chosen outside the box") && !t.contains("100.64.0.9") && !t.contains("Refresh")
+        open_dev(mut g, DEVBOX)
+        g.picks = [Pick { app: "claude", on: true }]
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == RULES && !view(g, 480.0, 560.0).contains("Which agents")
+    }
+}
+fn save_while_locked(mut g: Gui) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/r", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    on_msg(mut g, .SavePicks)
+    std.sys.Fs.lock(fd, .Unlock)?
+}
+test "devices: stopped firewall, and a rules file someone else is changing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui(RULES)?
+        std.sys.write_text("/a", "0")?
+        reload(mut g)
+        assert view(g, 940.0, 720.0).contains("The firewall is stopped")
+        open_dev(mut g, DEVBOX)
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        save_while_locked(mut g)?
+        assert text_of("/r") == RULES && g.note_bad && g.note.contains("Another program is changing") && g.picks.len() == 1
+        on_msg(mut g, .SavePicks)
+        assert !g.note_bad && g.note.contains("The change starts when the firewall runs again.")
+    }
+}
+
+/// Stands in for `tailscale status --json` when the command line runs in a test.
+priv layer FakeTailscale: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.args.len() == 2 && cmd.args[0] == "status" && cmd.args[1] == "--json"
+        std.sys.Output { status: .Code { code: 0 }, stdout: TAIL, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { let _ = pid; let _ = sig; fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+test "devices: the window and the command line write the same file for the same choice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Null, FakeTailscale } {
+        std.sys.Env.Test.set("BLOODFW_RULES", "/cli")
+        let starts: Vec<str> = [
+            RULES,
+            "${RULES}device claude $DEVBOX 100.64.0.5\n",
+            "${RULES}device claude 100.64.0.9\n# note\nssh claude devbox 100.64.0.9\n",
+            "${RULES}device claude $DEVBOX 100.64.0.9\n\n# kept\ndevice codex nas.tail-example.ts.net 100.64.0.10",
+        ]
+        for start in starts {
+            for app in 0..2 {
+                for query in [DEVBOX, "nas.tail-example.ts.net"] {
+                    for allow in [true, false] {
+                        std.sys.write_text("/cli", start)?
+                        let name = known()[app].clone()
+                        let _ = bloodfw.edit_device_rule(name, query, allow)
+                        let g = dev_gui(start)?
+                        let .Some(ix) = dev_of(g, query) else { assert false; return }
+                        let _ = save_picks("/r", g.devs[ix].d, [Pick { app: name, on: allow }])
+                        assert text_of("/r") == text_of("/cli")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- keyboard, sizes, long names and many devices ----------
+
+fn devices_by_keys(w: f32, h: f32) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    seed()?
+    let g = open_gui()
+    let m = sim(w, h)
+    frame(mut m, g)
+    let tabs = if fit(w, h).low_tabs { ui.key("root").child("head").child("tabs") } else { ui.key("root").child("head").child("top").child("tabs") }
+    for _ in 0..8 { if m.scene.focused() != tabs.child("Devices") { press(mut m, mut g, .Tab) } }
+    press(mut m, mut g, .Enter)
+    assert g.page == PAGE_DEVICES && g.ask == .Asking
+    answered(mut g, read_answer(TAIL))
+    let m2 = sim(w, h)
+    frame(mut m2, g)
+    for _ in 0..12 { if m2.scene.focused() != devs_id(g.devs[0].key) { press(mut m2, mut g, .Tab) } }
+    assert m2.scene.focused() == devs_id("desk.tail-example.ts.net")
+    press(mut m2, mut g, .Down)
+    if g.devs[1].key != DEVBOX { press(mut m2, mut g, .Up); press(mut m2, mut g, .Up) }
+    assert m2.scene.focused() == devs_id(DEVBOX)
+    press(mut m2, mut g, .Enter)
+    assert g.page == PAGE_DEVICE && m2.scene.focused() == agent_id(CLAUDE)
+    press(mut m2, mut g, .Down)
+    assert m2.scene.focused() == agent_id(CODEX) && g.picks.len() == 0
+    press(mut m2, mut g, .Space)
+    assert g.picks.len() == 1 && text_of("/r") == RULES
+    let save = content_id().child("act").child("save")
+    for _ in 0..12 { if m2.scene.focused() != save { press(mut m2, mut g, .Tab) } }
+    assert m2.scene.focused() == save
+    press(mut m2, mut g, .Enter)
+    assert text_of("/r") == "${RULES}device codex $DEVBOX 100.64.0.9\n"
+    assert g.page == PAGE_DEVICES && m2.scene.focused() == devs_id(DEVBOX)
+    press(mut m2, mut g, .Enter)
+    press(mut m2, mut g, .Escape)
+    assert g.page == PAGE_DEVICES && m2.scene.focused() == devs_id(DEVBOX)
+}
+test "devices: chosen with the keyboard only, normal size" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { devices_by_keys(940.0, 720.0)? } }
+test "devices: chosen with the keyboard only, small size" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { devices_by_keys(480.0, 560.0)? } }
+
+fn many(n: u64) -> str {
+    let long = ""
+    for _ in 0..60 { long.push("x") }
+    let peers = ""
+    for i in 0..n { if i > 0 { peers.push(",") }; peers.push("\"k$i\":{\"DNSName\":\"$long${100 + i}.tail-example.ts.net.\",\"TailscaleIPs\":[\"100.64.1.${i + 1}\"],\"Online\":true}") }
+    "{\"Peer\":{$peers}}"
+}
+test "devices: many devices with long names are paged, and every control fits at both sizes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let sizes: Vec<(f32, f32)> = [(940.0, 720.0), (480.0, 560.0)]
+        for size in sizes {
+            for beat in ["1", "0"] {
+                let g = dev_gui(RULES)?
+                std.sys.write_text("/a", beat)?
+                reload(mut g)
+                answered(mut g, read_answer(many(20)))
+                let (w, h) = size
+                let per = page_size(g, fit(w, h))
+                let m = sim(w, h)
+                frame(mut m, g)
+                assert g.devs.len() == 20 && inside(m, devs_id(g.devs[per - 1].key)) && inside(m, content_id().child("pager").child("next"))
+                press(mut m, mut g, .PageDown)
+                assert g.from == per && inside(m, devs_id(g.devs[per].key))
+                open_dev(mut g, g.devs[per].key.clone())
+                on_msg(mut g, .Tick1 { ix: CLAUDE })
+                let d = sim(w, h)
+                frame(mut d, g)
+                assert inside(d, agent_id(4)) && inside(d, content_id().child("act").child("save")) && inside(d, content_id().child("act").child("undo"))
+                on_msg(mut g, .Back)
+                assert g.from == per
+            }
+        }
+    }
+}
+test "devices: every control fits when an address changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui("${RULES}device claude $DEVBOX 100.64.0.5\n")?
+        open_dev(mut g, DEVBOX)
+        for size in [940.0f32, 480.0f32] {
+            let m = sim(size, if size < 640.0 { 560.0 } else { 720.0 })
+            frame(mut m, g)
+            assert inside(m, content_id().child("approve")) && inside(m, agent_id(4))
+        }
+    }
+}
+const DESK: str = "desk.tail-example.ts.net"
+
+test "devices: this computer is shown as such, says why, and takes no ticks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui(RULES)?
+        assert view(g, 940.0, 720.0).contains("100.64.0.1 · This computer")
+        open_dev(mut g, DESK)
+        let sizes: Vec<(f32, f32)> = [(940.0, 720.0), (480.0, 560.0)]
+            for size in sizes {
+            let t = view(g, size.0, size.1)
+            assert t.contains("This computer") && t.contains("cannot be chosen") && t.contains("shell outside the box")
+            assert !t.contains("Which agents may get in?") && !t.contains("No access") && !t.contains("old rule")
+        }
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        assert g.picks.len() == 0
+        g.picks = [Pick { app: "claude", on: true }]
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == RULES
+    }
+}
+test "devices: an old rule for this computer is said to be refused and can be removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for ip in ["100.64.0.1", "100.64.0.77"] {
+            // The second is an address this computer no longer has: nothing to approve again.
+            let g = dev_gui("${RULES}device claude $DESK $ip\n")?
+            open_dev(mut g, DESK)
+            let m = sim(480.0, 560.0)
+            frame(mut m, g)
+            let t = shown_text(m)
+            assert t.contains("the firewall refuses it") && t.contains("Remove the old rule") && !t.contains("Approve")
+            on_msg(mut g, .ApproveMoved)
+            assert text_of("/r") == "${RULES}device claude $DESK $ip\n"
+            assert click(mut m, mut g, content_id().child("drop"))
+            assert text_of("/r") == RULES && g.note.contains("Removed the old rule") && !g.note_bad
+            assert g.page == PAGE_DEVICES
+        }
+    }
+}
+test "window: a local rule for port 22 is warned about on the Rules page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for (rule, warns) in [("local claude 22", true), ("local * 22", true), ("local claude 3773", false)] {
+            let g = dev_gui("$RULES$rule\n")?
+            on_msg(mut g, .Nav { page: PAGE_RULES })
+            let sizes: Vec<(f32, f32)> = [(940.0, 720.0), (480.0, 560.0)]
+            for size in sizes {
+                let t = view(g, size.0, size.1)
+                assert t.contains("SSH into this computer is open") == warns
+                if warns { assert t.contains(rule) && t.contains("outside the box") }
+            }
+        }
+    }
+}
+test "window: a refused connection to this computer is explained" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = dev_gui(RULES)?
+        let w = explain(g, Line { app: "claude", host: "100.64.0.1", port: 22, deny: true, why: "this-computer", ts: 0, count: 1, key: "" })
+        assert w.title == "This computer" && w.detail.contains("shell outside the box")
+    }
+}

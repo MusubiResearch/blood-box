@@ -1,0 +1,177 @@
+/// Tailscale devices, shared by the command line and the window. Pure: the callers run `tailscale status --json`.
+namespace fw
+
+pub struct Device {
+    pub display_name: str,
+    pub short_name: str,
+    pub dns_name: str,
+    pub host_name: str,
+    pub ips: Vec<std.sys.IpAddr>,
+    pub online: bool,
+    /// Tailscale's `Self` entry: the computer the firewall runs on.
+    pub is_self: bool,
+}
+
+fn first_label(dns: str) -> str {
+    let parts = dns.split(".")
+    if parts.len() > 0 { parts[0].clone() } else { "" }
+}
+
+fn parse_one_device(v: std.json.Value, is_self: bool) -> Option<Device> {
+    let raw_host = (v.get("HostName") ?? std.json.Value.Null).as_str() ?? ""
+    let raw_dns = (v.get("DNSName") ?? std.json.Value.Null).as_str() ?? ""
+    let online = (v.get("Online") ?? std.json.Value.Null).as_bool() ?? false
+    let ips_val = v.get("TailscaleIPs") ?? std.json.Value.Null
+    let ips: Vec<std.sys.IpAddr> = []
+    match ips_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    if parse_ip_strict(s) is .Some(ip) {
+                        if !is_ssh_forbidden_ip(ip) && !ips.contains(ip) { ips.push(ip) }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if ips.len() == 0 { return .None }
+    let dns_name = normalize_host(raw_dns) ?? ""
+    let host_name = normalize_host(raw_host) ?? ""
+    let short_name = if !dns_name.is_empty() { first_label(dns_name) } else { host_name.clone() }
+    let display_name = if !short_name.is_empty() { short_name.clone() } else if !dns_name.is_empty() { dns_name.clone() } else { ip_text(ips[0]) }
+    .Some(Device { display_name, short_name, dns_name, host_name, ips, online, is_self })
+}
+
+pub fn primary_ip(d: Device) -> std.sys.IpAddr {
+    for ip in d.ips {
+        if ip is .V4(_) { return ip }
+    }
+    d.ips[0]
+}
+
+/// Parses ONLY HostName, DNSName, TailscaleIPs, and Online from `tailscale status --json`.
+/// Private fields (keys, emails, user IDs, profile URLs) are never read, stored, or shown.
+pub fn parse_tailscale_devices(json_text: str) -> Vec<Device> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(json_text)
+    let root = std.json.decode_value_bytes(raw.view_of(), 32)?
+    let out: Vec<Device> = []
+    let seen_ips: Vec<std.sys.IpAddr> = []
+    let self_v = root.get("Self") ?? std.json.Value.Null
+    if parse_one_device(self_v, true) is .Some(d) {
+        let pip = primary_ip(d)
+        if !seen_ips.contains(pip) { seen_ips.push(pip); out.push(move d) }
+    }
+    let peers = root.get("Peer") ?? std.json.Value.Null
+    match peers {
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if parse_one_device(values[i], false) is .Some(d) {
+                    let pip = primary_ip(d)
+                    if !seen_ips.contains(pip) { seen_ips.push(pip); out.push(move d) }
+                }
+            }
+        }
+        _ => {}
+    }
+    out.sort_by({ a, b =>
+        if a.display_name < b.display_name { .Less }
+        else if a.display_name > b.display_name { .Greater }
+        else {
+            let ia = ip_text(primary_ip(a))
+            let ib = ip_text(primary_ip(b))
+            if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+        }
+    })
+    out
+}
+
+/// Match a device by short name, full Tailscale DNS name, HostName, or IP, ignoring case and one final dot.
+pub fn match_devices(devs: [Device], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = query.trim()
+    if q.is_empty() { return out }
+    if parse_ip_strict(q) is .Some(qip) {
+        for i in 0..devs.len() {
+            if devs[i].ips.contains(qip) { out.push(i) }
+        }
+        return out
+    }
+    let .Some(qh) = normalize_host(q) else { return out }
+    for i in 0..devs.len() {
+        let d = devs[i]
+        if (!d.short_name.is_empty() && d.short_name == qh)
+            || (!d.dns_name.is_empty() && d.dns_name == qh)
+            || (!d.host_name.is_empty() && d.host_name == qh) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Who can get into a device today: apps approved for it, and apps another rule or mode lets in.
+pub struct Access { pub approved: Vec<str>, pub others: Vec<str> }
+
+/// Every name an agent could use for this device: its own, and any a rule pins to one of its addresses.
+pub fn device_names(p: Policy, d: Device) -> Vec<str> {
+    let names: Vec<str> = []
+    if !d.dns_name.is_empty() {
+        names.push(d.dns_name.clone())
+        if short_device_name(d.dns_name) is .Some(s) { names.push(s) }
+    }
+    for r in p.ssh_rules {
+        if !r.is_ip_only && r.ip is .Some(ip) { if d.ips.contains(ip) && !names.contains(r.host) { names.push(r.host.clone()) } }
+    }
+    for pa in p.pinned_allows { if pa.port == 22 && d.ips.contains(pa.ip) && !names.contains(pa.host) { names.push(pa.host.clone()) } }
+    names
+}
+
+/// Whether `app` can still SSH into the computer it runs on. In Shield and Strict the gate refuses every
+/// address of this computer, whatever the rules say; only mode Off, or a hand-written `local APP 22`, is left.
+pub fn self_opened(p: Policy, app: str) -> bool {
+    let mode = mode_for(p, app)
+    if mode == .Off { return true }
+    local_ok(p, app, "127.0.0.1", 22) && decide_port(p, app, "127.0.0.1", 22) == .Allow
+}
+
+/// `local` rules for port 22: each lets an app SSH into this computer, which is a shell outside the box.
+pub fn local_ssh_rules(p: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in p.locals {
+        let line = "local ${l.app} 22"
+        if l.port == 22 && !out.contains(line) { out.push(line) }
+    }
+    out
+}
+
+/// A host that is this computer just by how it is written: `localhost`, a loopback address or 0.0.0.0 and ::.
+pub fn is_own_literal(host: str) -> bool {
+    let .Some(h) = normalize_host(host) else { return false }
+    if is_localhost_name(h) { return true }
+    match parse_ip(h) {
+        .Some(ip) => is_loopback_ip(ip) || is_unspecified_ip(ip),
+        .None => false,
+    }
+}
+
+/// Asked with the same policy functions the gate uses, on port 22, by address and by name.
+pub fn device_access(p: Policy, d: Device) -> Access {
+    if d.is_self {
+        let others: Vec<str> = []
+        for app in known_apps() { if self_opened(p, app) { others.push("$app (${if mode_for(p, app) == .Off { "mode Off" } else { "local rule" }})") } }
+        return Access { approved: [], others }
+    }
+    let names = device_names(p, d)
+    let approved: Vec<str> = []
+    let others: Vec<str> = []
+    for app in known_apps() {
+        if !can_reach_any(p, app, names, d.ips) { continue }
+        let has = false
+        for r in p.ssh_rules { if r.app == app && r.ip is .Some(ip) { if d.ips.contains(ip) { has = true } } }
+        if mode_for(p, app) == .Off { others.push("$app (mode Off)") }
+        else if has { approved.push(app.clone()) }
+        else { others.push("$app (allow rule)") }
+    }
+    approved.sort()
+    Access { approved, others }
+}

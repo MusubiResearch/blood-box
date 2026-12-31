@@ -1,0 +1,260 @@
+#!/usr/bin/python3 -I
+"""Host-only Git smart HTTP adapter. Blood owns app identity, policy and routing."""
+import base64
+from contextlib import closing
+import http.client
+import os
+from pathlib import Path
+import re
+import socket
+import socketserver
+import ssl
+import subprocess
+import threading
+import time
+
+SITE = "github.com"
+CLI = "/usr/lib/blood-security-box/bin/bloodfw"
+GH = "/usr/bin/gh"
+LIMIT = 128 << 20
+PATH = re.compile(rb"/github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9_.-]{1,104})/(info/refs\?service=)?(git-(?:upload|receive)-pack)")
+SLOTS = threading.BoundedSemaphore(4)
+
+
+def request(stream):
+    line = stream.readline(1025)
+    match = re.fullmatch(rb"(GET|POST) ([!-~]+) HTTP/1\.[01]\r\n", line)
+    if not match:
+        raise ValueError
+    method, path = match.groups()
+    route = PATH.fullmatch(path)
+    if not route or (method == b"GET") != bool(route[3]):
+        raise ValueError
+    owner, repo, _, service = route.groups()
+    repo = repo.lower().removesuffix(b".git")
+    if not repo or repo in (b".", b"..") or repo.endswith(b".git"):
+        raise ValueError
+    headers = {}
+    for _ in range(64):
+        line = stream.readline(4097)
+        if line == b"\r\n":
+            break
+        field = re.fullmatch(rb"([a-zA-Z0-9-]+): *([ -~]*)\r\n", line)
+        if not field or field[1].lower() in headers:
+            raise ValueError
+        headers[field[1].lower()] = field[2]
+    else:
+        raise ValueError
+    if headers.get(b"host") != b"127.0.0.1:18081" or b"expect" in headers:
+        raise ValueError
+    return method.decode(), (owner.lower() + b"/" + repo).decode(), service.decode(), headers
+
+
+def body(stream, method, headers):
+    size = headers.get(b"content-length")
+    coding = headers.get(b"transfer-encoding")
+    if method == "GET" and (coding or size):
+        raise ValueError
+    if coding is None:
+        if size is None:
+            if method == "GET":
+                return b""
+            raise ValueError
+        if not re.fullmatch(rb"[0-9]{1,9}", size) or int(size) > LIMIT:
+            raise ValueError
+        data = stream.read(int(size))
+        if len(data) != int(size):
+            raise ValueError
+        return data
+    if coding != b"chunked" or size is not None:
+        raise ValueError
+    data = bytearray()
+    for _ in range(65536):
+        line = stream.readline(16)
+        if not re.fullmatch(rb"[0-9a-fA-F]{1,8}\r\n", line):
+            raise ValueError
+        n = int(line, 16)
+        if len(data) + n > LIMIT:
+            raise ValueError
+        part = stream.read(n)
+        if len(part) != n or stream.read(2) != b"\r\n":
+            raise ValueError
+        if not n:
+            return data
+        data.extend(part)
+    raise ValueError
+
+
+def approved(app, repo):
+    return subprocess.run([CLI, "--login-check", app, repo], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4).returncode == 0
+
+
+def credential():
+    env = {k: os.environ[k] for k in ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
+    env.update(PATH="/usr/bin", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1")
+    token = subprocess.check_output([GH, "auth", "token", "--hostname", SITE], env=env,
+                                    stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8).strip()
+    if not re.fullmatch(rb"[A-Za-z0-9_]{16,512}", token):
+        raise ValueError
+    return token
+
+
+def tunnel(gate, context):
+    # No proxy environment, redirects, alternate hosts or disabled verification.
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.settimeout(30)
+        sock.connect(str(gate))
+        sock.sendall(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n")
+        with sock.makefile("rb") as f:
+            if f.readline(256).split()[1:2] != [b"200"]:
+                raise OSError
+            for _ in range(32):
+                if f.readline(512) == b"\r\n":
+                    break
+            else:
+                raise OSError
+        return context.wrap_socket(sock, server_hostname=SITE)
+    except Exception:
+        sock.close()
+        raise
+
+
+def filtered_chunks(result, secrets):
+    # Withhold enough bytes to cover a credential crossing any read boundary.
+    hold = max(map(len, secrets)) - 1
+    pending = b""
+    total = 0
+    while chunk := result.read(256 * 1024):
+        total += len(chunk)
+        pending += chunk
+        if total > LIMIT or any(secret in pending for secret in secrets):
+            raise OSError
+        if len(pending) > hold:
+            yield pending[:-hold]
+            pending = pending[-hold:]
+    if result.length:
+        raise OSError
+    if pending:
+        yield pending
+
+
+def forward(server, method, repo, service, headers, data, send):
+    discovery = method == "GET"
+    tail = "info/refs?service=" + service if discovery else service
+    mime = "application/x-" + service
+    fields = {"User-Agent": "git/bloodfw", "Connection": "close"}
+    if not discovery:
+        fields["Content-Type"] = mime + "-request"
+        if headers.get(b"content-encoding") == b"gzip":
+            fields["Content-Encoding"] = "gzip"
+    if headers.get(b"git-protocol") == b"version=2":
+        fields["Git-Protocol"] = "version=2"
+    with closing(http.client.HTTPSConnection(SITE, timeout=30, context=server.context)) as upstream:
+        upstream.auto_open = False
+        upstream.sock = tunnel(server.gate, server.context)
+        token = credential()
+        if not approved(server.app, repo):
+            raise PermissionError
+        encoded = base64.b64encode(b"x-access-token:" + token)
+        fields["Authorization"] = "Basic " + encoded.decode()
+        upstream.request(method, f"/{repo}.git/{tail}", data if not discovery else None, fields)
+        result = upstream.getresponse()
+        expected = mime + ("-advertisement" if discovery else "-result")
+        if result.status != 200 or result.getheader("Content-Type") != expected or result.getheader("Content-Encoding"):
+            raise OSError
+        # Do not forward upstream headers, errors or redirects.
+        if not result.chunked and result.length is None:
+            raise OSError
+        if result.length is not None and result.length > LIMIT:
+            raise OSError
+        for chunk in filtered_chunks(result, (token, encoded, base64.b64encode(token))):
+            send(expected, chunk)
+
+
+class Handler(socketserver.StreamRequestHandler):
+    timeout = 30
+    started = False
+
+    def send_chunk(self, mime, chunk):
+        head = b""
+        if not self.started:
+            self.started = True
+            head = f"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".encode()
+        # Send framing and payload in one syscall without copying the pack.
+        parts = [head + f"{len(chunk):x}\r\n".encode(), chunk, b"\r\n"]
+        written = self.connection.sendmsg(parts)
+        for part in parts:
+            if written < len(part):
+                self.connection.sendall(memoryview(part)[written:])
+            written = max(0, written - len(part))
+
+    def handle(self):
+        method = repo = "-"
+        status, mime, payload = 400, "text/plain", b"Invalid Git request\n"
+        try:
+            method, repo, service, headers = request(self.rfile)
+            if not approved(self.server.app, repo):
+                raise PermissionError
+            data = body(self.rfile, method, headers)
+            status, payload = 502, b"GitHub login unavailable. Check gh, the gate and repository access.\n"
+            forward(self.server, method, repo, service, headers, data, self.send_chunk)
+            status, payload = 200, b""
+        except PermissionError:
+            status, payload = 403, b"GitHub login not approved for this app and repository\n"
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError):
+            pass
+        verdict = "allow" if status == 200 else "deny"
+        stamp = int(time.time())
+        with self.server.audit.open("a", encoding="ascii") as log:
+            log.write(f"{stamp} {self.server.app} {SITE} {repo} {method} {verdict}\n")
+        if self.started:
+            # An interrupted response must never appear complete to Git.
+            if status == 200:
+                self.wfile.write(b"0\r\n\r\n")
+            return
+        head = f"HTTP/1.1 {status} Git\r\nContent-Type: {mime}\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n"
+        self.wfile.write(head.encode() + payload)
+
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, runtime, app, audit, context):
+        self.app, self.gate = app, runtime / (app + ".sock")
+        self.audit, self.context = audit, context
+        folder = runtime / "logins" / app
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / "git.sock"
+        if path.is_socket():
+            path.unlink()
+        super().__init__(str(path), Handler)
+
+    def process_request(self, sock, addr):
+        if SLOTS.acquire(blocking=False):
+            super().process_request(sock, addr)
+        else:
+            self.shutdown_request(sock)
+
+    def process_request_thread(self, sock, addr):
+        try:
+            super().process_request_thread(sock, addr)
+        finally:
+            SLOTS.release()
+
+    def handle_error(self, request, client_address):
+        # Exception strings may contain network input.
+        print("Git login request failed", flush=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "bloodfw"
+    audit = Path.home() / ".local/state/bloodfw/logins.log"
+    audit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    context = ssl.create_default_context()
+    servers = [Server(runtime, app, audit, context) for app in ("claude", "codex", "gemini", "cursor-agent", "grok")]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Event().wait()

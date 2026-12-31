@@ -1,0 +1,1 @@
+Package { name: "fwmcp", deps: [Dep { name: "fw" }] }

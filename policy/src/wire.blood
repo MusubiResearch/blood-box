@@ -1,0 +1,425 @@
+/// Pure parsers for what the gate reads off the wire: the proxy CONNECT line and the TLS ClientHello.
+/// No services. Every index is checked before use; malformed input gives a "bad" answer, never a trap.
+namespace fw
+
+pub struct ConnectReq { pub host: str, pub port: u16 }
+
+pub enum Head { Need, Bad, Ok { req: ConnectReq, len: u64 } }
+
+pub const MAX_HEAD: u64 = 8192
+
+fn be16(b: [u8], i: u64) -> u64 { b[i].to_u64() * 256 + b[i + 1].to_u64() }
+
+fn is_token_byte(c: u8) -> bool {
+    std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c)
+        || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || (c >= 94 && c <= 96) || c == 124 || c == 126
+}
+
+/// Host and port of `b[t0..t1]`: either `[ipv6]:port` or `host:port`. A port of 0 means the port was left out,
+/// which only a Host header may do.
+fn authority(b: [u8], t0: u64, t1: u64, need_port: bool) -> Option<ConnectReq> {
+    if t1 <= t0 { return .None }
+    for k in t0..t1 {
+        let c = b[k]
+        // Visible ASCII only, and none of the characters that end a host in a URL.
+        if c < 33 || c > 126 || c == 35 || c == 47 || c == 63 || c == 64 || c == 92 { return .None }
+    }
+    let h0 = t0
+    let h1 = t1
+    let p0 = t1
+    if b[t0] == 91 {
+        let close = t0 + 1
+        while close < t1 && b[close] != 93 {
+            if b[close] == 91 { return .None }
+            close += 1
+        }
+        if close == t0 + 1 || close >= t1 { return .None }
+        h0 = t0 + 1
+        h1 = close
+        if close + 1 < t1 {
+            if b[close + 1] != 58 || close + 2 >= t1 { return .None }
+            p0 = close + 2
+        }
+    } else {
+        let colons: u64 = 0
+        for j in t0..t1 {
+            if b[j] == 91 || b[j] == 93 { return .None }
+            if b[j] == 58 { h1 = j; colons += 1 }
+        }
+        if colons > 1 || h1 == t0 { return .None }
+        if colons == 1 {
+            if h1 + 1 >= t1 { return .None }
+            p0 = h1 + 1
+        }
+    }
+    if need_port && p0 == t1 { return .None }
+    let port: u64 = 0
+    for k in p0..t1 {
+        let d = b[k]
+        if d < 48 || d > 57 { return .None }
+        port = port * 10 + (d - 48).to_u64()
+        if port > 65535 { return .None }
+    }
+    if p0 < t1 && port == 0 { return .None }
+    let host = std.bytes.Bytes.new()
+    for k in h0..h1 { host.push_byte(b[k]) }
+    let hs = host.to_str() ?? ""
+    if hs.is_empty() { return .None }
+    if normalize_host(hs).is_none() || (b[t0] == 91 && parse_ipv6(hs).is_none()) { return .None }
+    .Some(ConnectReq { host: hs, port: port.to_u16() })
+}
+
+fn same_host(a: str, b: str) -> bool { (normalize_host(a) ?? a.clone()) == (normalize_host(b) ?? b.clone()) }
+
+/// Reads a whole CONNECT request: `CONNECT host:port HTTP/1.0|1.1`, header lines, an empty line, all ended by
+/// CR LF and at most `MAX_HEAD` bytes. HTTP/1.1 needs one Host header; a Host header must name the target
+/// (its port may be left out for 80 and 443). `len` is the size to drop.
+pub fn parse_connect(b: [u8]) -> Head {
+    let n = b.len()
+    let verb = [67u8, 79, 78, 78, 69, 67, 84, 32]
+    for k in 0..(if n < 8 { n } else { 8 }) { if b[k] != verb[k] { return .Bad } }
+    let end: u64 = 0
+    let lim = if n < MAX_HEAD { n } else { MAX_HEAD }
+    for i in 0..lim {
+        let c = b[i]
+        if c == 0 || (c == 10 && (i == 0 || b[i - 1] != 13)) || (i > 0 && b[i - 1] == 13 && c != 10) { return .Bad }
+        if i >= 3 && c == 10 && b[i - 2] == 10 { end = i + 1; break }
+    }
+    if end == 0 { return if n >= MAX_HEAD { .Bad } else { .Need } }
+    // Request line: single spaces only.
+    let t1: u64 = 8
+    while t1 < end && b[t1] != 32 && b[t1] != 13 { t1 += 1 }
+    if t1 >= end || b[t1] != 32 { return .Bad }
+    let .Some(req) = authority(b, 8, t1, true) else { return .Bad }
+    let version = [32u8, 72, 84, 84, 80, 47, 49, 46]     // " HTTP/1."
+    if t1 + 11 > end || !bytes_prefix(b, t1, end, version) { return .Bad }
+    let minor = b[t1 + 8]
+    if (minor != 48 && minor != 49) || b[t1 + 9] != 13 { return .Bad }
+    let at = t1 + 11
+    let hosts: u64 = 0
+    while at + 2 < end {
+        let colon = at
+        while b[colon] != 13 && b[colon] != 58 {
+            if !is_token_byte(b[colon]) { return .Bad }
+            colon += 1
+        }
+        if colon == at || b[colon] != 58 { return .Bad }
+        let stop = colon + 1
+        while b[stop] != 13 {
+            let c = b[stop]
+            if (c < 32 && c != 9) || c == 127 { return .Bad }
+            stop += 1
+        }
+        let is_host = colon - at == 4 && (b[at] == 72 || b[at] == 104) && (b[at + 1] == 79 || b[at + 1] == 111)
+            && (b[at + 2] == 83 || b[at + 2] == 115) && (b[at + 3] == 84 || b[at + 3] == 116)
+        if is_host {
+            hosts += 1
+            let v0 = colon + 1
+            let v1 = stop
+            while v0 < v1 && (b[v0] == 32 || b[v0] == 9) { v0 += 1 }
+            while v1 > v0 && (b[v1 - 1] == 32 || b[v1 - 1] == 9) { v1 -= 1 }
+            let .Some(h) = authority(b, v0, v1, false) else { return .Bad }
+            let port_ok = h.port == req.port || (h.port == 0 && (req.port == 443 || req.port == 80))
+            if !port_ok || !same_host(h.host, req.host) { return .Bad }
+        }
+        at = stop + 2
+    }
+    if hosts > 1 || (hosts == 0 && minor == 49) { return .Bad }
+    .Ok { req, len: end }
+}
+
+pub enum Hello { Need, NotTls, Bad, TooLarge, NoSni, Sni { name: str } }
+
+/// The largest TLS record, and the largest ClientHello message (its 4-byte header included).
+pub const MAX_RECORD: u64 = 16384
+pub const MAX_HELLO: u64 = 65536
+
+/// How far a ClientHello has been read: whole records are taken once, so bytes that arrive one at a time
+/// stay cheap. `hs` is the handshake message joined from the records seen so far.
+pub struct HelloScan { pub at: u64, pub hs: std.bytes.Bytes }
+
+pub fn HelloScan.new() -> HelloScan { HelloScan { at: 0, hs: std.bytes.Bytes.new() } }
+
+/// `b` is everything received so far, from the first byte.
+pub fn scan_hello(mut s: HelloScan, b: [u8]) -> Hello {
+    loop {
+        let n = b.len()
+        if s.at >= n { return .Need }
+        let at = s.at
+        let rem = n - at
+        if b[at] != 22 || (rem >= 2 && b[at + 1] != 3) { return if at == 0 { .NotTls } else { .Bad } }
+        if rem < 5 { return .Need }
+        if b[at + 2] > 4 { return .Bad }
+        let rlen = be16(b, at + 3)
+        if rlen == 0 { return .Bad }
+        if rlen > MAX_RECORD { return .TooLarge }
+        if rem < 5 + rlen { return .Need }
+        for k in at + 5..at + 5 + rlen { s.hs.push_byte(b[k]) }
+        s.at = at + 5 + rlen
+        let hs = s.hs.view_of()
+        if hs[0] != 1 { return .Bad }
+        if hs.len() >= 4 {
+            let want = 4 + hs[1].to_u64() * 65536 + be16(hs, 2)
+            if want > MAX_HELLO { return .TooLarge }
+            // Nothing may follow the hello in its own record.
+            if hs.len() > want { return .Bad }
+            if hs.len() == want { return read_hello(hs) }
+        }
+    }
+}
+
+/// A list with its length in front (`wide`: two bytes, else one), that fills `len` exactly and holds whole items
+/// of `item` bytes, at least one.
+fn list_ok(m: [u8], at: u64, len: u64, wide: bool, item: u64) -> bool {
+    let head: u64 = if wide { 2 } else { 1 }
+    if len < head { return false }
+    let l = if wide { be16(m, at) } else { m[at].to_u64() }
+    l == len - head && l > 0 && l % item == 0
+}
+
+/// Items with their own length, filling `from..to`: `lead` bytes, then the length, then at least `least` bytes.
+fn items_ok(m: [u8], from: u64, to: u64, lead: u64, wide: bool, least: u64) -> bool {
+    let p = from
+    while p < to {
+        let head = lead + (if wide { 2u64 } else { 1u64 })
+        if p + head > to { return false }
+        let l = if wide { be16(m, p + lead) } else { m[p + lead].to_u64() }
+        if l < least || p + head + l > to { return false }
+        p += head + l
+    }
+    p == to
+}
+
+/// The inside of the extensions the TLS standards define. One we do not know is only checked for its length.
+fn extension_ok(m: [u8], ty: u64, at: u64, len: u64) -> bool {
+    match ty {
+        1 => len == 1,                                             // max_fragment_length
+        5 => len >= 1 && (m[at] != 1 || (len >= 5 && 3 + be16(m, at + 1) + 2 <= len && 5 + be16(m, at + 1) + be16(m, at + 3 + be16(m, at + 1)) == len)),
+        10 | 13 | 50 => list_ok(m, at, len, true, 2),              // groups, signature algorithms
+        11 | 45 => list_ok(m, at, len, false, 1),                  // point formats, PSK modes
+        16 => list_ok(m, at, len, true, 1) && items_ok(m, at + 2, at + len, 0, false, 1),       // ALPN
+        18 | 22 | 23 | 42 | 49 => len == 0,                        // flags with nothing inside
+        21 => (for k in at..at + len { if m[k] != 0 { break false } } else { true }),           // padding
+        27 | 43 => list_ok(m, at, len, false, 2),                  // certificate compression, versions
+        28 => len == 2,                                            // record_size_limit
+        41 => psk_ok(m, at, len),
+        44 => list_ok(m, at, len, true, 1),                        // cookie
+        51 => len >= 2 && be16(m, at) == len - 2 && items_ok(m, at + 2, at + len, 2, true, 1),  // key shares
+        65281 => len >= 1 && m[at].to_u64() == len - 1,            // renegotiation_info
+        _ => true,
+    }
+}
+
+/// Identities (each with a 4-byte age behind it), then as many binders.
+fn psk_ok(m: [u8], at: u64, len: u64) -> bool {
+    if len < 2 { return false }
+    let mid = at + 2 + be16(m, at)
+    let end = at + len
+    if mid + 2 > end || mid + 2 + be16(m, mid) != end { return false }
+    let ids: u64 = 0
+    let p = at + 2
+    while p < mid {
+        if p + 2 > mid { return false }
+        let l = be16(m, p)
+        if l == 0 || p + 2 + l + 4 > mid { return false }
+        p += 6 + l
+        ids += 1
+    }
+    let binders: u64 = 0
+    p = mid + 2
+    while p < end {
+        let l = m[p].to_u64()
+        if l < 32 || p + 1 + l > end { return false }
+        p += 1 + l
+        binders += 1
+    }
+    ids > 0 && ids == binders
+}
+
+/// Every length and every extension of a whole ClientHello message.
+fn read_hello(m: [u8]) -> Hello {
+    let n = m.len()
+    let p: u64 = 4 + 2 + 32
+    if p + 1 > n || m[4] != 3 { return .Bad }
+    let sid = m[p].to_u64()
+    if sid > 32 { return .Bad }
+    p += 1 + sid
+    if p + 2 > n { return .Bad }
+    let suites = be16(m, p)
+    if suites < 2 || suites % 2 != 0 { return .Bad }
+    p += 2 + suites
+    if p + 1 > n { return .Bad }
+    let comp = m[p].to_u64()
+    // "No compression" must be on offer, and nothing else counts since TLS 1.3 (checked below).
+    if comp < 1 || p + 1 + comp > n { return .Bad }
+    let plain = false
+    for k in p + 1..p + 1 + comp { if m[k] == 0 { plain = true } }
+    if !plain { return .Bad }
+    p += 1 + comp
+    if p == n { return .NoSni }
+    if p + 2 > n || p + 2 + be16(m, p) != n { return .Bad }
+    p += 2
+    let seen: Set<u64> = Set.new()
+    let name = ""
+    while p < n {
+        if p + 4 > n { return .Bad }
+        let ty = be16(m, p)
+        let len = be16(m, p + 2)
+        let body = p + 4
+        if body + len > n || !seen.insert(ty) { return .Bad }
+        if !extension_ok(m, ty, body, len) || (ty == 41 && body + len != n) { return .Bad }
+        if ty == 43 && comp != 1 {
+            // A hello that offers TLS 1.3 offers no other compression.
+            for k in 0..(len - 1) / 2 { if be16(m, body + 1 + 2 * k) == 772 { return .Bad } }
+        }
+        if ty == 0 {
+            // server_name: list_len(2), then exactly one entry: type(1)=0, name_len(2), name
+            if len < 6 || be16(m, body) != len - 2 || m[body + 2] != 0 { return .Bad }
+            let nlen = be16(m, body + 3)
+            if nlen == 0 || 5 + nlen != len { return .Bad }
+            let out = std.bytes.Bytes.new()
+            for k in body + 5..body + 5 + nlen {
+                if m[k] < 33 || m[k] > 126 { return .Bad }
+                out.push_byte(m[k])
+            }
+            name = out.to_str() ?? ""
+            if normalize_host(name).is_none() { return .Bad }
+        }
+        p = body + len
+    }
+    if name.is_empty() { .NoSni } else { .Sni { name } }
+}
+
+/// The ClientHello at the start of `b`.
+pub fn parse_client_hello(b: [u8]) -> Hello {
+    let s = HelloScan.new()
+    scan_hello(mut s, b)
+}
+
+/// For traffic to the internet: None when this hello may pass, else the reason for the log. `.Need` is for the
+/// caller to wait on.
+pub fn hello_refusal(connect_host: str, h: Hello) -> Option<str> {
+    match h {
+        .Sni { name } => {
+            let a = normalize_host(name) ?? "-a"
+            let c = normalize_host(connect_host) ?? "-c"
+            if a == c { .None } else { .Some("sni-mismatch") }
+        }
+        .NoSni => .Some("no-sni")
+        .NotTls => .Some("not-tls")
+        .Bad => .Some("bad-tls")
+        .TooLarge => .Some("hello-too-large")
+        .Need => .Some("bad-tls")
+    }
+}
+
+/// For a private address a rule opens: a TLS name must still be the host asked for; anything without one
+/// passes in Shield.
+pub fn private_hello_refusal(mode: Mode, connect_host: str, h: Hello) -> Option<str> {
+    let why = hello_refusal(connect_host, h)
+    match h {
+        .Sni { .. } => why
+        .NoSni | .NotTls | .Bad | .TooLarge => if mode == .Shield { .None } else { .Some("no-sni") }
+        .Need => why
+    }
+}
+
+// ---------- SSH identification line parser (RFC 4253 section 4.2) ----------
+
+@derive(Copy, Eq, Show)
+pub enum SshBanner { Need, Bad, Ok { len: u64 } }
+
+pub const MAX_SSH_LINE: u64 = 255
+pub const MAX_SSH_PRELINES: u64 = 8
+pub const MAX_SSH_SERVER_BUF: u64 = 4096
+
+fn bytes_prefix(b: [u8], at: u64, end: u64, lit: [u8]) -> bool {
+    if end - at < lit.len() { return false }
+    for i in 0..lit.len() {
+        if b[at + i] != lit[i] { return false }
+    }
+    true
+}
+
+fn partial_prefix_ok(b: [u8], lit: [u8]) -> bool {
+    let n = if b.len() < lit.len() { b.len() } else { lit.len() }
+    for i in 0..n {
+        if b[i] != lit[i] { return false }
+    }
+    true
+}
+
+/// Validates a complete SSH identification line `b[start..nl+1]` (including `\n`, length <= 255).
+/// Must begin with `SSH-2.0-` or `SSH-1.99-`, have at least one printable non-space softwareversion byte,
+/// and contain only printable ASCII (`32..=126`) before optional `\r` and `\n`.
+fn valid_ssh_ident(b: [u8], start: u64, nl: u64) -> bool {
+    let line_len = nl + 1 - start
+    if line_len > MAX_SSH_LINE { return false }
+    let end = if nl > start && b[nl - 1] == 13 { nl - 1 } else { nl }
+    let v2 = [83u8, 83, 72, 45, 50, 46, 48, 45]         // "SSH-2.0-"
+    let v199 = [83u8, 83, 72, 45, 49, 46, 57, 57, 45]   // "SSH-1.99-"
+    let sw_start: u64 = if bytes_prefix(b, start, end, v2) {
+        start + 8
+    } else if bytes_prefix(b, start, end, v199) {
+        start + 9
+    } else {
+        return false
+    }
+    if sw_start >= end { return false }
+    // First byte of softwareversion must be printable non-whitespace ASCII.
+    let first = b[sw_start]
+    if first < 33 || first > 126 { return false }
+    for i in sw_start..end {
+        let c = b[i]
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+/// Parse an SSH protocol identification exchange from `b`.
+/// When `allow_prelines` is false (client), the very first line must be `SSH-2.0-...` or `SSH-1.99-...`.
+/// When `allow_prelines` is true (server), up to `MAX_SSH_PRELINES` non-`SSH-` lines may precede it.
+/// Returns `.Ok { len }` where `len` is the byte offset right after the identification line's `\n`.
+pub fn parse_ssh_banner(b: [u8], allow_prelines: bool) -> SshBanner {
+    let n = b.len()
+    if n == 0 { return .Need }
+    if !allow_prelines {
+        let v2 = [83u8, 83, 72, 45, 50, 46, 48, 45]
+        let v199 = [83u8, 83, 72, 45, 49, 46, 57, 57, 45]
+        if !partial_prefix_ok(b, v2) && !partial_prefix_ok(b, v199) {
+            return .Bad
+        }
+        let lim = if n < MAX_SSH_LINE { n } else { MAX_SSH_LINE }
+        for i in 0..lim {
+            if b[i] == 0 { return .Bad }
+            if b[i] == 10 {
+                return if valid_ssh_ident(b, 0, i) { .Ok { len: i + 1 } } else { .Bad }
+            }
+        }
+        return if n >= MAX_SSH_LINE { .Bad } else { .Need }
+    }
+    // Server side: optional bounded pre-banner lines (not starting with "SSH-"), then identification line.
+    let ssh_tag = [83u8, 83, 72, 45] // "SSH-"
+    let pos: u64 = 0
+    let prelines: u64 = 0
+    while pos < n {
+        if pos >= MAX_SSH_SERVER_BUF { return .Bad }
+        let rem = n - pos
+        let lim = if rem < MAX_SSH_LINE { n } else { pos + MAX_SSH_LINE }
+        let nl: u64 = lim
+        for i in pos..lim {
+            if b[i] == 0 { return .Bad }
+            if b[i] == 10 { nl = i; break }
+        }
+        if nl == lim {
+            return if rem >= MAX_SSH_LINE || n >= MAX_SSH_SERVER_BUF { .Bad } else { .Need }
+        }
+        if bytes_prefix(b, pos, nl, ssh_tag) {
+            return if valid_ssh_ident(b, pos, nl) { .Ok { len: nl + 1 } } else { .Bad }
+        }
+        prelines += 1
+        if prelines > MAX_SSH_PRELINES { return .Bad }
+        pos = nl + 1
+    }
+    .Need
+}

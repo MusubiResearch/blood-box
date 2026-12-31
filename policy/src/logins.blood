@@ -1,0 +1,86 @@
+/// GitHub smart HTTP only. A blank scope means all repositories.
+namespace fw
+
+pub struct Login { pub app: str, pub scope: str }
+
+pub fn login_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if std.text.is_ascii_upper(c) { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+pub fn valid_repo(repo: str, wildcard: bool) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return false }
+    for j in 0..2 {
+        let s = parts[j]
+        if wildcard && j == 1 && s == "*" { continue }
+        if s.is_empty() || s == "." || s == ".." || s.len() > 100 || s.ends_with(".git") { return false }
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if !(std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == 45 || (j == 1 && (c == 46 || c == 95))) { return false }
+        }
+    }
+    true
+}
+
+pub fn valid_scope(scope: str) -> bool {
+    if scope.is_empty() { return true }
+    if !scope.starts_with("repo:") { return false }
+    let repo: view str = scope[5..scope.len()]
+    valid_repo(repo.to_owned(), true)
+}
+
+pub fn login_scopes(p: Policy, app: str) -> Vec<str> {
+    let scopes: Vec<str> = []
+    for l in p.logins { if l.app == app { scopes.push(l.scope.clone()) } }
+    scopes
+}
+
+pub fn login_ok(p: Policy, app: str, repo: str) -> bool {
+    let name = login_lower(repo)
+    if !valid_repo(name, false) || decide_port(p, app, "github.com", 443) != .Allow { return false }
+    let scopes = login_scopes(p, app)
+    scopes.contains("") || scopes.contains("repo:$name") || scopes.contains("repo:${name.split("/")[0]}/*")
+}
+
+/// Report overlapping grants even when a temporary network block masks them.
+pub fn login_remains(p: Policy, app: str, removed: str) -> bool {
+    for current in login_scopes(p, app) {
+        if removed.is_empty() || current.is_empty() || current == removed { return true }
+        if current.split("/")[0] == removed.split("/")[0] && (current.ends_with("/*") || removed.ends_with("/*")) { return true }
+    }
+    false
+}
+
+pub fn edit_login(text: str, app: str, scope: str, allow: bool) -> str {
+    let out = ""
+    for line in text.lines() {
+        let w = split_words(line.trim())
+        if w.len() >= 3 && w[0] == "token" && w[1] == app {
+            let current = if w.len() == 4 { login_lower(w[3]) } else { "" }
+            if allow && current == scope { return text.clone() }
+            if !allow && (scope.is_empty() || current == scope) { continue }
+        }
+        out.push("$line\n")
+    }
+    if allow {
+        out.push("token $app github.com")
+        if !scope.is_empty() { out.push(" $scope") }
+        out.push("\n")
+    }
+    out
+}
+
+test "GitHub scopes match whole repositories and the firewall still decides" {
+    let rules = "no-blocklist\ntoken codex github.com repo:Demo/One\ntoken claude github.com repo:demo/*\n"
+    let p = parse_rules(rules)?
+    assert login_ok(p, "codex", "demo/ONE")
+    assert !login_ok(p, "codex", "demo/ones") && !login_ok(p, "codex", "demo/../one")
+    assert login_ok(p, "claude", "demo/two") && !login_ok(p, "claude", "other/one")
+    assert !login_ok(parse_rules("${rules}mode codex offline\n")?, "codex", "demo/one")
+    assert !login_ok(parse_rules(edit_login(rules, "codex", "", false))?, "codex", "demo/one")
+}

@@ -1,0 +1,113 @@
+/// Device SSH material stays outside the writable private home. Recompute it
+/// on launch as well as setup and CLI edits, so GUI and manual edits count.
+namespace bloodfw
+
+fn approved_names(p: fw.Policy, app: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for r in p.devices {
+        if r.app != app { continue }
+        names.push(fw.ip_text(r.ip))
+        if !r.name.is_empty() {
+            names.push(r.name.clone())
+            if fw.short_device_name(r.name) is .Some(short) { names.push(short) }
+        }
+    }
+    names
+}
+
+/// Rebuild records, never copy comments or other members of a host list.
+/// Unsupported host patterns cannot grant trust. Refuse ambiguous revocations.
+fn device_keys(names: Vec<str>, text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        let fields = fw.split_words(line.trim())
+        if fields.len() == 0 || fields[0].starts_with("#") { continue }
+        let revoked = fields[0] == "@revoked"
+        let start: u64 = if revoked { 1 } else { 0 }
+        if fields.len() < start + 3 { if revoked { return "" }; continue }
+        let hosts = ascii_lower(fields[start])
+        if hosts.contains("!") || hosts.contains("*") || hosts.contains("?") || hosts.starts_with("|") {
+            if revoked { return "" }
+            continue
+        }
+        let kind = fields[start + 1]
+        let key = fields[start + 2]
+        if !(kind == "ssh-ed25519" || kind == "ssh-rsa" || kind == "ecdsa-sha2-nistp256" || kind == "ecdsa-sha2-nistp384" || kind == "ecdsa-sha2-nistp521") {
+            if revoked { return "" }
+            continue
+        }
+        let valid = key.starts_with("AAAA") && key.len() <= 16384
+        for i in 0..key.len() {
+            let c = key.byte(i)
+            if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == 43 || c == 47 || c == 61) { valid = false; break }
+        }
+        if !valid { if revoked { return "" }; continue }
+        for host in hosts.split(",") {
+            if names.contains(host) {
+                if revoked { out.push("@revoked ") }
+                out.push("$host $kind $key\n")
+            }
+        }
+    }
+    out
+}
+
+/// A single literal alias per Host block. Reconstruct only simple values.
+/// Close the block on Match or Include rather than guessing its scope.
+fn device_config(names: Vec<str>, text: str) -> str {
+    let out = ""
+    let alias = ""
+    let target = ""
+    let user = ""
+    let port = ""
+    let supported = true
+    for raw in "$text\nHost *".lines() {
+        let (k, v) = split_ssh_kv(raw)
+        if k == "host" || k == "match" || k == "include" {
+            if supported && !alias.is_empty() && names.contains(target) && (alias == target || fw.parse_ip(alias).is_none()) {
+                out.push("Host $alias\n  HostName $target\n  StrictHostKeyChecking yes\n")
+                if !user.is_empty() { out.push("  User $user\n") }
+                if !port.is_empty() { out.push("  Port $port\n") }
+            }
+            supported = true
+            alias = ""
+            if k == "host" && v.len() <= 253 && !v.starts_with("-") && safe_username(v) == v { alias = ascii_lower(v) }
+            target = alias.clone()
+            user = ""
+            port = ""
+        } else if !alias.is_empty() {
+            if k == "hostname" { target = ascii_lower(v) }
+            if k == "user" && !v.starts_with("-") && safe_username(v) == v { user = v.clone() }
+            if k == "port" {
+                // Device rules only open port 22. Never silently redirect a different port.
+                if v != "22" { supported = false }
+                port = v.clone()
+            }
+        }
+    }
+    for name in names { out.push("Host $name\n  StrictHostKeyChecking yes\n") }
+    if !out.is_empty() { out.push("Host *\n") }
+    out
+}
+
+pub fn device_ssh(real_home: str, app: str, p: fw.Policy) -> (str, str) needs { std.sys.Fs, std.os.Libc } {
+    let names = approved_names(p, app)
+    if names.len() == 0 { return ("", "") }
+    let .Ok(fd) = open_verified_dir_fd("$real_home/.ssh") else { return (device_config(names, ""), "") }
+    defer std.os.close_quiet(std.os.from_raw(fd))
+    let dir = "/proc/self/fd/$fd"
+    let config = read_optional_regular("$dir/config", true, SSH_CONFIG_MAX) ?? ""
+    let hosts = read_optional_regular("$dir/known_hosts", true, SSH_CONFIG_MAX) ?? ""
+    (device_config(names, config), device_keys(names, hosts))
+}
+
+pub fn refresh_device_keys(app: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let root = std.sys.Fs.resolve(home()) ?? home()
+    let (pol, _) = read_rules_checked(rules_path())
+    let p = pol ?? fw.Policy.empty()
+    let (_, keys) = device_ssh(root, app, p)
+    if keys.is_empty() && approved_names(p, app).len() > 0 {
+        std.sys.Stdio.eprintln("bloodfw: no matching SSH host keys for $app. Verify the device outside the box first, then restart the app.")
+    }
+    put_private(root, ".local/share/bloodfw/ssh/$app/known_hosts", std.bytes.of_str(keys).view_of(), false)
+}

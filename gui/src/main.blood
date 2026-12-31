@@ -1,0 +1,595 @@
+/// Blood Firewall window (Blood Security Box, tool 1).
+/// Six pages: Home (one status message, then the apps), Activity (what was blocked and why), Rules, Devices, Logins, About.
+/// Home opens a page where one app's mode is picked and then applied with a button.
+/// Re-reads the rules, log and the gate's published state every second.
+namespace fwgui
+
+@derive(Copy, Eq) pub enum Win { Main }
+@derive(Copy, Eq)
+pub enum Msg {
+    AskLogin { ix: u64 }, Login { ix: u64, allow: bool },
+    Tick, Nav { page: u64 }, OpenApp { ix: u64 }, Draft { mode: u64 }, Apply, Back, Filter { all: bool }, Toggle { ix: u64 }, Shut,
+    Turn { to: u64 }, Unfold, Raw, ShowLine { line: u64 }, DismissNote, Escape, FocusApp { ix: u64 }, FocusCard { mode: u64 }, FocusLine { ix: u64 }, Close,
+    Refresh, Look, OpenDev { ix: u64 }, FocusDev { ix: u64 }, Tick1 { ix: u64 }, FocusAgent { ix: u64, up: bool }, SavePicks, UndoPicks, ApproveMoved, DropSelf,
+}
+
+
+// ---------- sizes ----------
+
+@derive(Copy)
+pub struct Fit { pub narrow: bool, pub low_tabs: bool, pub short: bool, pub pad: f32, pub room: f32 }
+
+pub fn fit(w: f32, h: f32) -> Fit {
+    let narrow = w < 640.0
+    let pad: f32 = if narrow { 14.0 } else { 24.0 }
+    let full: f32 = if w < 760.0 { w } else { 760.0 }
+    Fit { narrow, low_tabs: w < 780.0, short: h < 620.0, pad, room: full - pad * 2.0 }
+}
+
+pub const PAGE_ROWS: u64 = 6
+pub const SHORT_ROWS: u64 = 4
+/// Rows on one page. Everything clickable has to fit in the window, because Tab skips what is scrolled away.
+pub fn page_size(s: Gui, f: Fit) -> u64 {
+    if s.page == PAGE_LOGINS { return if f.short { 3 } else { 5 } }
+    let n = if f.short { SHORT_ROWS } else { PAGE_ROWS }
+    if s.page == PAGE_RULES { if s.raw || !(s.rules is .Good) { if f.short { 6 } else { 14 } } else { if f.short { 4 } else { 9 } } } else if s.page == PAGE_HOME { if f.short { 3 } else { 6 } } else if s.page == PAGE_DEVICES { if f.short { 3 } else { 6 } } else { n }
+}
+
+/// The apps Home shows right now, as row numbers: seen ones first.
+pub fn shown_apps(s: Gui, f: Fit) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.rows.len() { if s.rows[i].seen { out.push(i) } }
+    if folded(s, f) { return out }
+    for i in 0..s.rows.len() { if !s.rows[i].seen { out.push(i) } }
+    out
+}
+
+/// Unseen apps fold away when there is something more important to read. Never fold an app the status tells you to open.
+pub fn folded(s: Gui, f: Fit) -> bool {
+    if s.unfold { return false }
+    let seen = false
+    for r in s.rows { if r.seen { seen = true } else if r.mode == OFF { return false } }
+    let st = state_of(s)
+    seen && (f.short || !(st == .Normal || st == .NoApp))
+}
+
+pub fn list_len(s: Gui, f: Fit) -> u64 {
+    if s.page == PAGE_LOGINS { return known().len() }
+    if s.page == PAGE_ACTIVITY { if s.show_all { s.feed.len() } else { s.hits.len() } }
+    else if s.page == PAGE_RULES { if s.raw || !(s.rules is .Good) { s.rules_text.lines().len() } else { rule_items(s.policy).len() } }
+    else if s.page == PAGE_HOME { shown_apps(s, f).len() } else if s.page == PAGE_DEVICES { s.devs.len() } else { 0 }
+}
+
+/// The first row shown: always the start of a page, and never past the end of a list that got shorter.
+fn start_of(s: Gui, f: Fit) -> u64 {
+    let n = list_len(s, f)
+    let per = page_size(s, f)
+    if n == 0 { 0 } else if s.from < n { s.from / per * per } else { (n - 1) / per * per }
+}
+
+// ---------- ids, for moving the focus ----------
+
+fn content_id() -> ui.Id { ui.key("root").child("main").child("mid").child("content") }
+fn app_id(s: Gui, ix: u64) -> ui.Id { content_id().child(if s.rows[ix].seen { "apps" } else { "others" }).child("g").child("app-${s.rows[ix].app}") }
+fn card_id(m: u64) -> ui.Id { content_id().child("cards").index(m) }
+fn line_id(ix: u64) -> ui.Id { content_id().child("list").index(ix) }
+
+// ---------- pieces ----------
+
+fn tab(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, page: u64, label: str) {
+    let on = s.page == page || (page == PAGE_HOME && s.page == PAGE_MODE) || (page == PAGE_DEVICES && s.page == PAGE_DEVICE)
+    let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { p.surface }), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), radius: 6.0, focus_for: v.scope_id().child(label), ..ui.Style.plain() })
+    v.col(label, ui.Box { style: st, w: if f.low_tabs { .Fill } else { .Hug }, align: .Center, gap: 3.0, pad: ui.Insets { left: if f.low_tabs { 4.0 } else { 14.0 }, right: if f.low_tabs { 4.0 } else { 14.0 }, top: 7.0, bottom: 5.0 } }) { mut v =>
+        v.on_click(Msg.Nav { page })
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        say(mut v, "t", label, 13.0, if on { BOLD } else { REG }, if on { p.text } else { p.dim })
+        let bar = v.style(ui.Style { bg: .Some(if on { p.text } else { p.surface }), ..ui.Style.plain() })
+        v.row("u", ui.Box { style: bar, w: .Fixed(if f.low_tabs { 60.0 } else { 44.0 }), h: .Fixed(2.0) }) { mut v => v.decorative() }
+    }
+}
+
+fn tabs(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    v.row("tabs", ui.Box { w: if f.low_tabs { .Fill } else { .Hug }, gap: 6.0 }) { mut v =>
+        tab(s, mut v, p, f, PAGE_HOME, "Home")
+        tab(s, mut v, p, f, PAGE_ACTIVITY, "Activity")
+        tab(s, mut v, p, f, PAGE_RULES, "Rules")
+        tab(s, mut v, p, f, PAGE_DEVICES, "Devices")
+        tab(s, mut v, p, f, PAGE_LOGINS, "Logins")
+        tab(s, mut v, p, f, PAGE_ABOUT, "About")
+    }
+}
+
+fn header(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    let b = banner(s)
+    let st = v.style(ui.Style { bg: .Some(p.surface), ..ui.Style.plain() })
+    v.col("head", ui.Box { style: st, gap: 6.0, pad: ui.Insets.xy(if f.narrow { 14.0 } else { 20.0 }, 8.0) }) { mut v =>
+        v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            app_icon(s, mut v, "logo", "blood-firewall", 28.0)
+            say(mut v, "n", "Blood Firewall", 15.0, BOLD, p.text)
+            sign(mut v, "cs", tone_mark(b.tone), 18.0, tone_ink(p, b.tone))
+            say(mut v, "ct", b.chip, 12.0, REG, p.dim)
+            v.spacer("sp", .Fill, .Hug)
+            if !f.low_tabs { tabs(s, mut v, p, f) }
+        }
+        if f.low_tabs { tabs(s, mut v, p, f) }
+    }
+    let line = v.style(ui.Style { bg: .Some(p.line), ..ui.Style.plain() })
+    v.row("hl", ui.Box { style: line, h: .Fixed(1.0) }) { mut _v => }
+}
+
+fn title(mut v: ui.View<Msg>, p: Pal, key: str, text: str) { say(mut v, key, text, 22.0, BOLD, p.text) }
+
+fn section(mut v: ui.View<Msg>, p: Pal, key: str, head: str, text: str) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        say(mut v, "h", head, 15.0, BOLD, p.text)
+        if !text.is_empty() { sub(mut v, p, "s", text) }
+    }
+}
+
+/// Newer / Older (or Back / More), only when the list does not fit on one page.
+fn pager(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, prev: str, next: str) {
+    let n = list_len(s, f)
+    let per = page_size(s, f)
+    if n <= per { return }
+    let from = start_of(s, f)
+    let end = if from + per < n { from + per } else { n }
+    v.row("pager", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if from > 0 { button(mut v, p, "prev", prev, .Plain, Msg.Turn { to: from - per }) }
+        if end < n { button(mut v, p, "next", next, .Plain, Msg.Turn { to: end }) }
+        sub(mut v, p, "at", "${from + 1} to $end of $n")
+    }
+}
+
+fn banner_box(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    let b = banner(s)
+    let st = v.style(ui.Style { bg: .Some(tone_bg(p, b.tone)), radius: 10.0, ..ui.Style.plain() })
+    v.row("status", ui.Box { style: st, gap: if f.narrow { 12.0 } else { 16.0 }, pad: if f.narrow { ui.Insets.xy(14.0, 12.0) } else { ui.Insets.xy(20.0, 18.0) } }) { mut v =>
+        sign(mut v, "s", tone_mark(b.tone), if f.narrow { 28.0 } else { 40.0 }, tone_ink(p, b.tone))
+        v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+            say(mut v, "h", b.head, if f.narrow { 18.0 } else { 22.0 }, BOLD, p.text)
+            say(mut v, "b", b.text, 13.0, REG, p.text)
+            if !b.next.is_empty() { v.spacer("g", .Fill, .Fixed(4.0)); say(mut v, "n", b.next, 13.0, BOLD, p.text) }
+            if !b.code.is_empty() { code(mut v, p, "c", b.code) }
+            if b.line > 0 { v.spacer("g2", .Fill, .Fixed(4.0)); button(mut v, p, "line", "Show line ${b.line}", .Plain, Msg.ShowLine { line: b.line }) }
+        }
+    }
+}
+
+fn summary(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    if !s.log_ok { notice(mut v, p, "nolog", .Warn, "The firewall log cannot be read", "Blocked connections and last use are not known. Next: make this file readable: ${s.log_path}"); return }
+    let any = false
+    for r in s.rows { if r.seen { any = true } }
+    if !any { return }
+    v.row("sum", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "h", blocked_head(s.blocked_today, s.partial), 15.0, BOLD, p.text)
+            if s.partial { sub(mut v, p, "part", "Partial count: only the newest 5,000 log lines are read, and today has more.") }
+            if s.hits.len() == 0 { sub(mut v, p, "l", "That is normal. Apps do not always contact addresses on your block list.") }
+            else {
+                let h = s.hits[0]
+                host_text(mut v, "l", Named { pre: "Latest: ", host: host_label(h.host), post: ", ${display_name(h.app)}, ${ago(h.ts, s.now)}" }, 12.5, REG, p.dim, f.room - 180.0)
+            }
+        }
+        if s.hits.len() > 0 { button(mut v, p, "why", "See what and why", .Plain, Msg.Nav { page: PAGE_ACTIVITY }) }
+    }
+}
+
+fn app_row(s: Gui, mut v: ui.View<Msg>, p: Pal, ix: u64, at: u64, order: [u64]) {
+    let r = s.rows[ix]
+    // The gate says which modes it enforces even when the file cannot; only a good file can be changed.
+    let known_mode = s.rules is .Good || s.told
+    let can_change = s.rules is .Good
+    let st = v.style(if can_change { row_style(p, v.scope_id().child("app-${r.app}")) } else { ui.Style { radius: 6.0, ..ui.Style.plain() } })
+    v.row("app-${r.app}", ui.Box { style: st, gap: 12.0, align: .Center, min_h: 52.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        if can_change {
+            v.on_click(Msg.OpenApp { ix })
+            if at > 0 { v.on_key(.Up, ui.Mods {}, Msg.FocusApp { ix: order[at - 1] }) }
+            if at + 1 < order.len() { v.on_key(.Down, ui.Mods {}, Msg.FocusApp { ix: order[at + 1] }) }
+        }
+        app_icon(s, mut v, "av", r.app, 30.0)
+        v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "a", display_name(r.app), 14.0, BOLD, p.text)
+            sub(mut v, p, "c", if !s.log_ok { "Last use not known" } else { row_text(r, s.now, s.partial) })
+        }
+        if !known_mode { sign(mut v, "q", "?", 18.0, p.dim); say(mut v, "m", "Unknown", 13.0, BOLD, p.dim) }
+        else {
+            if r.mode == OFF { sign(mut v, "q", "!", 18.0, p.bad) }
+            say(mut v, "m", modes()[r.mode], 13.0, BOLD, if r.mode == OFF { p.bad } else { p.text })
+            if can_change { say(mut v, "go", "Change ›", 12.5, REG, p.link) }
+        }
+    }
+}
+
+fn home(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    banner_box(s, mut v, p, f)
+    summary(s, mut v, p, f)
+    let all = shown_apps(s, f)
+    let from = start_of(s, f)
+    let order = all.slice(from, if from + page_size(s, f) < all.len() { from + page_size(s, f) } else { all.len() })
+    let seen: u64 = 0
+    for ix in order { if s.rows[ix].seen { seen += 1 } }
+    if seen > 0 {
+        v.col("apps", ui.Box { gap: 8.0 }) { mut v =>
+            section(mut v, p, "h", "Apps using the firewall", "")
+            group(mut v, p, "g") { mut v => for i in 0..seen { app_row(s, mut v, p, order[i], i, order.view_of()) } }
+        }
+    }
+    if seen < order.len() {
+        v.col("others", ui.Box { gap: 8.0 }) { mut v =>
+            section(mut v, p, "h", if s.log_ok { "Not seen yet" } else { "Apps" }, if s.log_ok { "No recent connections through the firewall. If you start these apps another way, they skip it." } else { "" })
+            group(mut v, p, "g") { mut v => for i in seen..order.len() { app_row(s, mut v, p, order[i], i, order.view_of()) } }
+        }
+    }
+    pager(s, mut v, p, f, "Previous apps", "More apps")
+    if folded(s, f) {
+        let n = s.rows.len() - all.len()
+        if n > 0 { button(mut v, p, "unfold", if n == 1 { "Show 1 app not seen yet" } else { "Show $n apps not seen yet" }, .Plain, Msg.Unfold) }
+    }
+}
+
+fn card(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, m: u64, now_mode: u64) {
+    let on = s.draft == m
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.raised } else { p.surface }), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), radius: 8.0, focus_for: v.scope_id().index(m),
+        border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { p.text } else { p.control }), ..ui.Style.plain()
+    })
+    v.row_ix(m, ui.Box { style: st, gap: 12.0, pad: ui.Insets.xy(14.0, if f.short { 6.0 } else { 10.0 }) }) { mut v =>
+        v.on_click(Msg.Draft { mode: m })
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if m > 0 { v.on_key(.Up, ui.Mods {}, Msg.FocusCard { mode: m - 1 }) }
+        if m < OFF { v.on_key(.Down, ui.Mods {}, Msg.FocusCard { mode: m + 1 }) }
+        let ring = v.style(ui.Style { corners: .Circle, border_w: 1.5, border: .Some(if on { p.text } else { p.control }), ..ui.Style.plain() })
+        v.row("ring", ui.Box { style: ring, w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if on { let dot = v.style(ui.Style { corners: .Circle, bg: .Some(p.text), ..ui.Style.plain() }); v.row("dot", ui.Box { style: dot, w: .Fixed(8.0), h: .Fixed(8.0) }) { mut _v => } }
+        }
+        v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("a", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if m == OFF { say(mut v, "w", "!", 14.0, BOLD, p.bad) }
+                say(mut v, "n", modes()[m], 14.0, BOLD, p.text)
+                if m == now_mode { say(mut v, "now", "set now", 12.0, REG, p.dim) }
+            }
+            say(mut v, "l1", mode_line(m), 13.0, REG, p.text)
+            if on || !f.short { sub(mut v, p, "l2", mode_fact(s.policy, s.app, m)) }
+        }
+    }
+}
+
+fn mode_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    let name = display_name(s.app)
+    v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        button(mut v, p, "back", "‹ Home", .Plain, Msg.Back)
+        app_icon(s, mut v, "av", s.app, if f.short { 24.0 } else { 28.0 })
+        title(mut v, p, "n", name)
+    }
+    let .Some(ix) = row_of(s, s.app) else { return }
+    if !(s.rules is .Good) {
+        let b = banner(s)
+        notice(mut v, p, "bad", .Warn, "Modes cannot be changed right now", "${b.text} ${b.next}")
+        if !b.code.is_empty() { code(mut v, p, "c", b.code) }
+        if b.line > 0 { button(mut v, p, "line", "Show line ${b.line}", .Plain, Msg.ShowLine { line: b.line }) }
+        return
+    }
+    let mode = s.rows[ix].mode
+    say(mut v, "q", "What may $name reach?", 15.0, BOLD, p.text)
+    v.col("cards", ui.Box { gap: if f.short { 6.0 } else { 8.0 } }) { mut v => for m in 0..4 { card(s, mut v, p, f, m, mode) } }
+    let same = s.draft == mode
+    if s.draft == OFF && !same { notice(mut v, p, "off", .Bad, "Trackers will be able to get out", "$name can also reach your home network and this computer. It stays off until you change it back.") }
+    v.row("act", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if same { button(mut v, p, "same", "$name is already set to ${modes()[mode]}", .Dead, Msg.Back) }
+        else {
+            if s.draft == OFF { button(mut v, p, "apply", "Turn off filtering for $name", .Danger, Msg.Apply) }
+            else { button(mut v, p, "apply", "Use ${modes()[s.draft]} for $name", .Primary, Msg.Apply) }
+            button(mut v, p, "keep", "Keep ${modes()[mode]}", .Plain, Msg.Back)
+        }
+    }
+    if f.short && s.draft == OFF && !same { return }
+    sub(mut v, p, "tip", if s.gate_up { "New connections follow within about a second. Open ones stay open, except with Offline, which closes them." } else { "The change starts when the firewall runs again." })
+}
+
+fn details(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, l: Line, w: Why) {
+    v.col("det", ui.Box { gap: 6.0, pad: ui.Insets { left: if f.narrow { 12.0 } else { 100.0 }, right: 12.0, top: 4.0, bottom: 12.0 } }) { mut v =>
+        say(mut v, "full", host_label(l.host), 13.0, BOLD, p.text)
+        say(mut v, "d", w.detail, 13.0, REG, p.text)
+        if !w.todo.is_empty() { say(mut v, "t", w.todo, 13.0, REG, p.text) }
+        for i in 0..w.lines.len() { code(mut v, p, "l$i", w.lines[i]) }
+    }
+}
+
+fn line_row(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, ix: u64, l: Line, from: u64, end: u64) {
+    let open = s.open == l.key
+    let w = explain(s, l)
+    v.row_ix(ix, ui.Box { style: v.style(row_style(p, v.scope_id().index(ix))), gap: 12.0, align: .Center, min_h: 52.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.on_click(Msg.Toggle { ix })
+        v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        if ix > from { v.on_key(.Up, ui.Mods {}, Msg.FocusLine { ix: ix - 1 }) }
+        if ix + 1 < end { v.on_key(.Down, ui.Mods {}, Msg.FocusLine { ix: ix + 1 }) }
+        let ink = if l.deny { p.bad } else { p.ok }
+        v.row("v", ui.Box { w: .Fixed(if f.narrow { 14.0 } else { 78.0 }), gap: 6.0, align: .Center }) { mut v =>
+            mark(mut v, "s", if l.deny { "×" } else { TICK }, 12.0, ink)
+            if !f.narrow { say(mut v, "w", if l.deny { "Blocked" } else { "Allowed" }, 12.0, BOLD, ink) }
+        }
+        v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+            host_text(mut v, "h", Named { pre: "", host: host_label(l.host), post: "" }, 14.0, BOLD, p.text, f.room - (if f.narrow { 214.0 } else { 278.0 }))
+            sub(mut v, p, "a", "${display_name(l.app)} · ${w.title} · ${l.count} ${if l.count == 1 { "time" } else { "times" }}")
+        }
+        say(mut v, "t", ago(l.ts, s.now), 12.5, REG, p.dim)
+        say(mut v, "d", if open { "Close" } else { "Details" }, 12.5, REG, p.link)
+    }
+    if open { v.col("d$ix", ui.Box {}) { mut v => details(s, mut v, p, f, l, w) } }
+}
+
+fn activity(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    v.row("bar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        title(mut v, p, "t", "Activity")
+        v.spacer("sp", .Fill, .Hug)
+        button(mut v, p, "blocked", "Blocked", if s.show_all { .Plain } else { .Chosen }, Msg.Filter { all: false })
+        button(mut v, p, "all", "All", if s.show_all { .Chosen } else { .Plain }, Msg.Filter { all: true })
+    }
+    if stopped(s) { notice(mut v, p, "stop", .Warn, "The firewall is stopped", "This list is from before it stopped. Start it with: $START") }
+    if !s.log_ok { notice(mut v, p, "nolog", .Warn, "The firewall log cannot be read", "Next: make this file readable: ${s.log_path}"); return }
+    let n = list_len(s, f)
+    if n == 0 {
+        group(mut v, p, "none") { mut v =>
+            v.col("e", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(20.0, 24.0) }) { mut v =>
+                say(mut v, "h", if s.show_all || s.feed.len() == 0 { "No connections yet" } else { "Nothing blocked yet" }, 15.0, BOLD, p.text)
+                sub(mut v, p, "s", if s.show_all || s.feed.len() == 0 { "Start an app through the firewall to see its connections here. For example: bloodfw run claude" } else { "Apps are connecting, and none of those connections broke a rule." })
+            }
+        }
+        return
+    }
+    let from = start_of(s, f)
+    let end = if from + page_size(s, f) < n { from + page_size(s, f) } else { n }
+    let solo = n
+    // Where room is short, an open entry hides the others, so every control stays inside the window.
+    if f.short || stopped(s) { for i in 0..n { if (if s.show_all { s.feed[i].key == s.open } else { s.hits[i].key == s.open }) { solo = i; break } } }
+    group(mut v, p, "list") { mut v =>
+        for i in from..end {
+            if solo < n && i != solo { continue }
+            if s.show_all { line_row(s, mut v, p, f, i, s.feed[i], from, end) } else { line_row(s, mut v, p, f, i, s.hits[i], from, end) }
+        }
+    }
+    if solo < n { button(mut v, p, "shut", "Back to the list", .Plain, Msg.Shut) } else { pager(s, mut v, p, f, "Newer", "Older") }
+    sub(mut v, p, "foot", "From the newest 5,000 lines of the firewall log.")
+}
+
+fn raw_file(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    let bad: u64 = match s.rules { .Broken { line } => line, _ => 0 }
+    let lines = s.rules_text.lines()
+    let from = start_of(s, f)
+    let end = if from + page_size(s, f) < lines.len() { from + page_size(s, f) } else { lines.len() }
+    group(mut v, p, "file") { mut v =>
+        for k in from..end {
+            let hit = k + 1 == bad
+            let st = code_style(p)
+            if hit { st.color = .Some(p.bad) } else if lines[k].starts_with("#") { st.color = .Some(p.dim) }
+            let back = v.style(ui.Style { bg: .Some(if hit { p.bad_bg } else { p.surface }), radius: 4.0, ..ui.Style.plain() })
+            v.row_ix(k, ui.Box { style: back, gap: 10.0, pad: ui.Insets.xy(8.0, 1.0) }) { mut v =>
+                v.text("t", if hit { "× line ${k + 1}: ${lines[k]}" } else if lines[k].is_empty() { " " } else { lines[k].clone() }, v.style(st))
+            }
+        }
+    }
+    pager(s, mut v, p, f, "Previous lines", "More lines")
+}
+
+fn rules_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        title(mut v, p, "t", "Rules")
+        v.spacer("sp", .Fill, .Hug)
+        if s.rules is .Good { button(mut v, p, "raw", if s.raw { "Show as a list" } else { "Show the file" }, .Plain, Msg.Raw) }
+    }
+    match s.rules {
+        .Missing => notice(mut v, p, "bad", .Warn, "There is no rules file", "Next: put it back here: ${s.rules_path}")
+        .Unreadable => notice(mut v, p, "bad", .Warn, "The rules file cannot be read", "Next: make this file readable: ${s.rules_path}")
+        .Broken { line } => {
+            if line > 0 {
+                notice(mut v, p, "bad", .Warn, "Line $line cannot be read", "Most lines have three parts, like: deny codex ab.chatgpt.com. An IP address, private or public, needs its port as a fourth part, like: allow codex 192.0.2.7 443. Next: fix line $line in ${s.rules_path} and save it.")
+            } else {
+                notice(mut v, p, "bad", .Warn, "The rules file is incomplete", "A rules file needs at least one deny rule, or the line 'no-blocklist'. Next: fix ${s.rules_path} and save it.")
+            }
+            raw_file(s, mut v, p, f)
+        }
+        .Good => {
+            sub(mut v, p, "path", "To change these, edit ${s.rules_path}")
+            if s.raw { raw_file(s, mut v, p, f) } else { rule_lists(s, mut v, p, f) }
+        }
+    }
+}
+
+fn rule_lists(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    let broad = fw.broad_private_allows(s.policy)
+    if broad.len() > 0 {
+        let first = broad[0]
+        let canon = fw.canonical_ip_str(first.host)
+        notice(mut v, p, "broad", .Warn, "Private address open on every port", "'allow ${first.app} ${first.host}' has no port, so it opens all ports on ${first.host}. Add a port, like: allow ${first.app} $canon 443")
+    }
+    let local22 = fw.local_ssh_rules(s.policy)
+    if local22.len() > 0 {
+        notice(mut v, p, "local22", .Warn, "SSH into this computer is open", "'${local22[0]}' lets an agent SSH into this computer and get a shell outside the box. Delete the line unless you mean it.")
+    }
+    let items = rule_items(s.policy)
+    if items.len() == 0 { notice(mut v, p, "empty", .Warn, "There are no rules", "Shield blocks nothing on the internet, and Strict lets nothing through."); return }
+    let from = start_of(s, f)
+    let end = if from + page_size(s, f) < items.len() { from + page_size(s, f) } else { items.len() }
+    let kinds: Vec<Kind> = [.Deny, .Allow, .Local]
+    for k in 0..3 {
+        let any = false
+        for i in from..end { if items[i].kind == kinds[k] { any = true } }
+        if !any { continue }
+        let (head, text) = match kinds[k] {
+            .Deny => ("Block list", "Blocked in Shield and Strict."),
+            .Allow => ("Allowed list", "The only internet addresses that work in Strict."),
+            .Local => ("Open on this computer", "Ports the app may use on this computer."),
+        }
+        v.col("kind$k", ui.Box { gap: 6.0 }) { mut v =>
+            section(mut v, p, "h", head, text)
+            group(mut v, p, "g") { mut v =>
+                for i in from..end {
+                    if items[i].kind != kinds[k] { continue }
+                    v.row_ix(i, ui.Box { gap: 12.0, pad: ui.Insets.xy(10.0, if f.short { 3.0 } else { 5.0 }) }) { mut v =>
+                        v.col("w", ui.Box {}) { mut v => say(mut v, "t", items[i].what, 13.0, REG, p.text) }
+                        say(mut v, "a", items[i].who, 13.0, REG, p.dim)
+                    }
+                }
+            }
+        }
+    }
+    pager(s, mut v, p, f, "Previous rules", "More rules")
+}
+
+fn toast(s: Gui, mut v: ui.View<Msg>, p: Pal) {
+    if s.note.is_empty() { return }
+    let tone = if s.note_bad { Tone.Bad } else { Tone.Ok }
+    v.row("toast", ui.Box { justify: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(tone_bg(p, tone)), border_w: 1.0, border: .Some(tone_ink(p, tone)), radius: 6.0, ..ui.Style.plain() })
+        v.row("box", ui.Box { style: st, max_w: 732.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            sign(mut v, "s", tone_mark(tone), 18.0, tone_ink(p, tone))
+            v.col("t", ui.Box {}) { mut v => say(mut v, "m", s.note, 13.0, REG, p.text) }
+            button(mut v, p, "ok", "OK", .Plain, Msg.DismissNote)
+        }
+    }
+}
+
+pub fn draw(_w: Win, s: Gui, mut v: ui.View<Msg>) {
+    let p = pal(s)
+    let f = fit(v.width(), v.height())
+    v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_HOME })
+    v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_ACTIVITY })
+    v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_RULES })
+    v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_ABOUT })
+    v.key(.Char { ch: '5' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_DEVICES })
+    v.key(.Escape, ui.Mods {}, Msg.Escape)
+    let from = start_of(s, f)
+    let per = page_size(s, f)
+    if from + per < list_len(s, f) { v.key(.PageDown, ui.Mods {}, Msg.Turn { to: from + per }) }
+    if from > 0 { v.key(.PageUp, ui.Mods {}, Msg.Turn { to: from - per }) }
+    let root = v.style(ui.Style { bg: .Some(p.bg), ..ui.Style.plain() })
+    v.col("root", ui.Box { style: root, h: .Fill, gap: 0.0 }) { mut v =>
+        header(s, mut v, p, f)
+        v.scroll("main", ui.Box { w: .Fill, h: .Fill }) { mut v => v.row("mid", ui.Box { justify: .Center }) { mut v =>
+            v.col("content", ui.Box { gap: if f.short { 10.0 } else { 16.0 }, max_w: 760.0, pad: ui.Insets.xy(f.pad, if f.narrow { 14.0 } else { 20.0 }) }) { mut v =>
+                if s.page == PAGE_MODE { mode_page(s, mut v, p, f) }
+                else if s.page == PAGE_ACTIVITY { activity(s, mut v, p, f) }
+                else if s.page == PAGE_RULES { rules_page(s, mut v, p, f) }
+                else if s.page == PAGE_LOGINS { logins_page(s, mut v, p, f) }
+                else if s.page == PAGE_ABOUT { about_page(s, mut v, p, f) }
+                else if s.page == PAGE_DEVICES { devices_page(s, mut v, p, f) }
+                else if s.page == PAGE_DEVICE { device_page(s, mut v, p, f) }
+                else { home(s, mut v, p, f) }
+            }
+        } }
+        toast(s, mut v, p)
+    }
+}
+
+// ---------- what each action does ----------
+
+fn go(mut s: Gui, page: u64) { s.page = page; s.from = 0; s.open = ""; s.note = ""; s.picks = [] }
+
+/// Leave the mode or device page without saving, and put the focus back on the row it was opened from.
+fn leave(mut s: Gui, mut cmds: ui.Cmds<Msg>) {
+    if s.page == PAGE_DEVICE || s.page == PAGE_DEVICES {
+        s.page = PAGE_DEVICES
+        s.picks = []
+        cmds.focus(devs_id(s.dev))
+        return
+    }
+    s.page = PAGE_HOME
+    if row_of(s, s.app) is .Some(ix) { cmds.focus(app_id(s, ix)) }
+}
+
+pub fn on(mut s: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
+    match move msg {
+        .AskLogin { ix } => { s.open = if ix < known().len() { known()[ix].clone() } else { "" } }
+        .Login { ix, allow } => save_login(mut s, ix, allow)
+        .Tick => reload(mut s)
+        .Nav { page } => { go(mut s, page); if page == PAGE_DEVICES { ask_devices(mut s) } }
+        .OpenApp { ix } => if ix < s.rows.len() && s.rules is .Good {
+            s.app = s.rows[ix].app.clone()
+            s.draft = s.rows[ix].mode
+            s.page = PAGE_MODE
+            s.note = ""
+            cmds.focus(card_id(s.draft))
+        }
+        .Draft { mode } => if mode <= OFF { s.draft = mode }
+        .Apply => { apply(mut s); if s.page == PAGE_HOME { leave(mut s, mut cmds) } }
+        .Back => leave(mut s, mut cmds)
+        .Filter { all } => { s.show_all = all; s.from = 0; s.open = "" }
+        .Toggle { ix } => if ix < (if s.show_all { s.feed.len() } else { s.hits.len() }) {
+            let key = if s.show_all { s.feed[ix].key.clone() } else { s.hits[ix].key.clone() }
+            s.open = if s.open == key { "" } else { key }
+        }
+        .Shut => s.open = ""
+        .Turn { to } => { s.from = to; s.open = "" }
+        .Unfold => s.unfold = true
+        .Raw => { s.raw = !s.raw; s.from = 0 }
+        .ShowLine { line } => { go(mut s, PAGE_RULES); if line > 0 { s.from = line - 1 } }
+        .DismissNote => s.note = ""
+        .Escape => if s.page == PAGE_MODE || s.page == PAGE_DEVICE { s.note = ""; leave(mut s, mut cmds) } else if !s.open.is_empty() { s.open = "" } else { s.note = "" }
+        .FocusApp { ix } => if ix < s.rows.len() { cmds.focus(app_id(s, ix)) }
+        .FocusCard { mode } => cmds.focus(card_id(mode))
+        .FocusLine { ix } => cmds.focus(line_id(ix))
+        .Refresh => ask_devices(mut s)
+        .Look => {}
+        .OpenDev { ix } => if ix < s.devs.len() {
+            s.dev = s.devs[ix].key.clone()
+            s.picks = []
+            s.note = ""
+            s.page = PAGE_DEVICE
+            cmds.focus(first_agent(s, 0, false) ?? content_id().child("bar").child("back"))
+        }
+        .FocusDev { ix } => if ix < s.devs.len() { cmds.focus(devs_id(s.devs[ix].key)) }
+        .Tick1 { ix } => tick(mut s, ix)
+        .FocusAgent { ix, up } => if first_agent(s, ix, up) is .Some(id) { cmds.focus(id) }
+        .SavePicks => { apply_picks(mut s); if s.page == PAGE_DEVICES { leave(mut s, mut cmds) } }
+        .UndoPicks => s.picks = []
+        .ApproveMoved => { approve_moved(mut s); if s.page == PAGE_DEVICES { leave(mut s, mut cmds) } }
+        .DropSelf => { drop_self(mut s); if s.page == PAGE_DEVICES { leave(mut s, mut cmds) } }
+        .Close => cmds.quit()
+    }
+}
+
+fn shell(s: Gui, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.window_with(Win.Main, "Blood Firewall", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(940.0, 720.0), min: .Some(ui.Size.new(480.0, 560.0)) }
+        theme: if s.light { .Light } else { .Dark }
+    })
+    sh.every("tick", std.time.seconds(1), Msg.Tick)
+    if s.ask is .Asking { sh.every("ask", std.time.millis(60), Msg.Look) }
+    sh.on_close(Msg.Close)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let rules_path = std.sys.Env.var("BLOODFW_RULES") ?? "$home/.config/bloodfw/rules"
+    let log_path = std.sys.Env.var("BLOODFW_LOG") ?? "$home/.local/state/bloodfw/gate.jsonl"
+    let state_path = "$rt/bloodfw/state.json"
+    let s = build(read_snapshot(rules_path, log_path, state_path))
+    s.rules_path = rules_path
+    s.log_path = log_path
+    s.state_path = state_path
+    s.light = (std.sys.Env.var("BLOODFW_THEME") ?? "") == "light"
+    let page = std.num.parse_u64(std.sys.Env.var("BLOODFW_PAGE") ?? "0") ?? 0
+    s.page = if page <= PAGE_ABOUT || page == PAGE_DEVICES || page == PAGE_LOGINS { page } else { PAGE_HOME }
+    s.boxed = in_box()
+    if s.page == PAGE_DEVICES { ask_devices(mut s) }
+    let bin = std.sys.Env.var("BLOODFW_TAILSCALE_BIN") ?? "tailscale"
+    let probe: Option<Probe> = .None
+    let pics = read_logos(find_assets())
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        while r.next(mut s, shell, draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds); serve_ask(mut s, mut probe, bin) }) {
+            if !s.logos_tried {
+                let got: Vec<Logo> = []
+                let opened = r.with_window(Win.Main) { mut w =>
+                    for p in pics { got.push(Logo { name: p.name.clone(), id: w.upload_image(p.rgba.view_of(), p.w, p.h) }) }
+                }
+                if opened { s.logos = got; s.logos_tried = true }
+            }
+        }
+        match move probe { .Some(p) => end_ask(move p), .None => {} }
+    }
+    0
+}

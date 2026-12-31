@@ -1,0 +1,977 @@
+/// Blood Firewall policy core. Pure: no services, no I/O, so it cannot reach the network or disk.
+/// Rules:
+///   allow <app|*> <host|*.suffix>
+///   allow <app|*> <ip> <port>            (a bare public address is closed without one)
+///   allow <app> <name> <ip> <port>
+///   ssh   <app> <name> <ip>
+///   ssh   <app> <ip>
+///   ssh   <app> <name>
+///   device <app> <full_name> <ip>     (written by `bloodfw allow-device`)
+///   device <app> <ip>
+///   deny  <app|*> <host|*.suffix>
+///   local <app|*> <port>
+///   mode  <app|*> <shield|strict|offline|off>
+///   no-blocklist
+/// Modes, chosen per app:
+///   shield  (default) internet works; every denied host (telemetry) is blocked; private addresses stay closed.
+///   strict  only allowed hosts work; everything else blocked.
+///   offline nothing gets out.
+///   off     firewall off for this app (permits private and denied addresses).
+/// In shield and strict, deny always wins over local and allow. A host that is not a valid DNS name or IP is blocked.
+namespace fw
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Allow, Deny }
+
+@derive(Copy, Eq, Show)
+pub enum RuleErr { Syntax, Empty, NoBlocklist }
+
+@derive(Copy, Eq, Show)
+pub struct BadRule { pub line: u64, pub kind: RuleErr }
+
+pub struct Rule { pub allow: bool, pub app: str, pub host: str, pub port: u16 }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Shield, Strict, Offline, Off }
+
+pub struct AppMode { pub app: str, pub mode: Mode }
+
+pub struct LocalPort { pub app: str, pub port: u16 }
+
+pub struct SshRule {
+    pub app: str,
+    pub host: str,
+    pub ip: Option<std.sys.IpAddr>,
+    pub is_ip_only: bool,
+    /// Expanded from a `device` line.
+    pub from_device: bool,
+}
+
+/// One approved device: the single line `device APP FULL_NAME IP` (`name` is empty without a Tailscale name).
+pub struct DeviceRule {
+    pub app: str,
+    pub name: str,
+    pub ip: std.sys.IpAddr,
+}
+
+pub struct PinnedAllow {
+    pub app: str,
+    pub host: str,
+    pub ip: std.sys.IpAddr,
+    pub port: u16,
+}
+
+pub struct Policy {
+    pub rules: Vec<Rule>,
+    pub modes: Vec<AppMode>,
+    pub default_mode: Mode,
+    pub locals: Vec<LocalPort>,
+    pub ssh_rules: Vec<SshRule>,
+    pub pinned_allows: Vec<PinnedAllow>,
+    pub devices: Vec<DeviceRule>,
+    pub logins: Vec<Login> = [],
+    pub no_blocklist: bool,
+}
+
+pub fn Policy.empty() -> Policy { Policy { rules: [], modes: [], default_mode: .Shield, locals: [], ssh_rules: [], pinned_allows: [], devices: [], no_blocklist: false } }
+
+/// The one shared list of apps the gate, CLI and window know about.
+pub fn known_apps() -> Vec<str> { ["claude", "codex", "gemini", "cursor-agent", "grok"] }
+
+pub fn is_known_app(app: str) -> bool { known_apps().contains(app) }
+
+pub fn bad_rule_message(e: BadRule) -> str {
+    match e.kind {
+        .Empty => "invalid rules file: file is empty",
+        .NoBlocklist => "invalid rules file: no deny rules (add a deny rule or 'no-blocklist')",
+        .Syntax => "bad rules file, line ${e.line}",
+    }
+}
+
+/// The mode for an app: its own line if it has one, else `mode *`, else shield.
+pub fn mode_for(p: Policy, app: str) -> Mode {
+    let m = p.default_mode
+    for am in p.modes { if am.app == app { m = am.mode } }
+    m
+}
+
+pub fn parse_mode(w: str) -> Option<Mode> {
+    if w == "shield" { .Some(.Shield) } else if w == "strict" { .Some(.Strict) } else if w == "offline" { .Some(.Offline) } else if w == "off" { .Some(.Off) } else { .None }
+}
+
+// ---------- pure IPv4 and IPv6 address parser & classifier ----------
+
+/// Parse one POSIX inet_aton component (decimal, 0x hex, or leading-0 octal).
+fn parse_ipv4_part(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    if n >= 2 && s.byte(0) == 48 && (s.byte(1) == 120 || s.byte(1) == 88) {
+        if n == 2 { return .None }
+        let v: u64 = 0
+        for i in 2..n {
+            let b = s.byte(i)
+            let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+                else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+                else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+                else { return .None }
+            if v > 268435455 { return .None }
+            v = v * 16 + d
+        }
+        return .Some(v)
+    }
+    if n >= 2 && s.byte(0) == 48 {
+        let v: u64 = 0
+        for i in 1..n {
+            let b = s.byte(i)
+            if b < 48 || b > 55 { return .None }
+            if v > 536870911 { return .None }
+            v = v * 8 + (b - 48).to_u64()
+        }
+        return .Some(v)
+    }
+    let v: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        if v > 429496729 { return .None }
+        v = v * 10 + (b - 48).to_u64()
+        if v > 4294967295 { return .None }
+    }
+    .Some(v)
+}
+
+/// Strict dotted-quad IPv4 (`a.b.c.d`, decimal only, no leading zeros).
+pub fn parse_ipv4_strict(h: str) -> Option<[u8; 4]> {
+    let parts = h.split(".")
+    if parts.len() != 4 { return .None }
+    let out: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..4 {
+        let x = parts[i]
+        if x.is_empty() || x.len() > 3 { return .None }
+        if x.len() > 1 && x.byte(0) == 48 { return .None }
+        let v: u64 = 0
+        for k in 0..x.len() {
+            let b = x.byte(k)
+            if b < 48 || b > 57 { return .None }
+            v = v * 10 + (b - 48).to_u64()
+        }
+        if v > 255 { return .None }
+        out[i] = v.to_u8()
+    }
+    .Some(out)
+}
+
+/// Standard or POSIX/inet_aton IPv4 (`127.1`, `2130706433`, `127.0.1`, `0x7f000001`, `0177.0.0.1`, `0`).
+pub fn parse_ipv4_any(h: str) -> Option<[u8; 4]> {
+    let parts = h.split(".")
+    let k = parts.len()
+    if k == 0 || k > 4 { return .None }
+    let vals: Vec<u64> = []
+    for p in parts {
+        let .Some(v) = parse_ipv4_part(p) else { return .None }
+        vals.push(v)
+    }
+    let bits: u64 = if k == 1 {
+        if vals[0] > 4294967295 { return .None }
+        vals[0]
+    } else if k == 2 {
+        if vals[0] > 255 || vals[1] > 16777215 { return .None }
+        vals[0] * 16777216 + vals[1]
+    } else if k == 3 {
+        if vals[0] > 255 || vals[1] > 255 || vals[2] > 65535 { return .None }
+        vals[0] * 16777216 + vals[1] * 65536 + vals[2]
+    } else {
+        if vals[0] > 255 || vals[1] > 255 || vals[2] > 255 || vals[3] > 255 { return .None }
+        vals[0] * 16777216 + vals[1] * 65536 + vals[2] * 256 + vals[3]
+    }
+    let b0 = (bits / 16777216).to_u8()
+    let b1 = ((bits / 65536) % 256).to_u8()
+    let b2 = ((bits / 256) % 256).to_u8()
+    let b3 = (bits % 256).to_u8()
+    .Some([b0, b1, b2, b3])
+}
+
+pub fn parse_ipv6(h: str) -> Option<[u8; 16]> {
+    if !h.contains(":") { return .None }
+    try { .Some(std.sys.Ipv6Addr.parse(h)?.octets()) } catch { std.Malformed { .. } => .None }
+}
+
+/// Parse any IPv4 (including short/hex/octal) or IPv6 literal.
+pub fn parse_ip(h: str) -> Option<std.sys.IpAddr> {
+    if h.contains(":") {
+        let .Some(b) = parse_ipv6(h) else { return .None }
+        return .Some(.V6(std.sys.Ipv6Addr.from_octets(b)))
+    }
+    let .Some(o) = parse_ipv4_any(h) else { return .None }
+    .Some(.V4(std.sys.Ipv4Addr.from_octets(o)))
+}
+
+/// Parse only strict dotted-quad IPv4 or IPv6 literals.
+pub fn parse_ip_strict(h: str) -> Option<std.sys.IpAddr> {
+    if h.contains(":") {
+        let .Some(b) = parse_ipv6(h) else { return .None }
+        return .Some(.V6(std.sys.Ipv6Addr.from_octets(b)))
+    }
+    let .Some(o) = parse_ipv4_strict(h) else { return .None }
+    .Some(.V4(std.sys.Ipv4Addr.from_octets(o)))
+}
+
+pub fn ip_text(ip: std.sys.IpAddr) -> str {
+    match ip { .V4(v4) => v4.text(), .V6(v6) => v6.text() }
+}
+
+pub fn canonical_ip_str(h: str) -> str {
+    match parse_ip(h) { .Some(ip) => ip_text(ip), .None => h.clone() }
+}
+
+/// Forbidden for SSH and pinned device rules:
+/// IPv4 0/8 (unspecified), 127/8 (loopback), 169.254/16 (link-local), 224/4 (multicast), 240/4 (reserved),
+/// and the special ranges 192.0.0/24, 192.0.2/24, 198.18/15, 198.51.100/24, 203.0.113/24.
+pub fn is_ssh_forbidden_v4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || o[0] >= 224
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+}
+
+/// Inside 2001::/23, the blocks that really are reachable on the internet.
+fn is_global_in_2001_23(b: [u8; 16]) -> bool {
+    if b[2] != 0 { return false }
+    if b[3] == 1 {
+        for i in 4..15 { if b[i] != 0 { return false } }
+        return b[15] >= 1 && b[15] <= 3
+    }
+    b[3] == 3 || (b[3] == 4 && b[4] == 1 && b[5] == 18) || (b[3] >= 32 && b[3] <= 63)
+}
+
+/// SSH and pinned rules open only global unicast (2000::/3 without its special ranges), unique-local
+/// fc00::/7, and IPv4-mapped addresses of an allowed IPv4. Everything else is refused, including
+/// loopback, link-local, multicast, 64:ff9b::/96 and IPv4-compatible addresses.
+pub fn is_ssh_forbidden_v6(b: [u8; 16]) -> bool {
+    if ipv4_mapped_v6(b) is .Some(v4) { return is_ssh_forbidden_v4(v4) }
+    if b[0] == 252 || b[0] == 253 { return false }
+    if b[0] < 32 || b[0] > 63 { return true }
+    if b[0] == 32 && b[1] == 1 {
+        if b[2] == 13 && b[3] == 184 { return true }
+        if b[2] < 2 { return !is_global_in_2001_23(b) }
+    }
+    if b[0] == 32 && b[1] == 2 { return true }
+    b[0] == 63 && b[1] == 255 && b[2] < 16
+}
+
+pub fn is_ssh_forbidden_ip(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(v4) => is_ssh_forbidden_v4(v4.octets()), .V6(v6) => is_ssh_forbidden_v6(v6.octets()) }
+}
+
+/// 0.0.0.0, :: and ::ffff:0.0.0.0. Connecting to one of them reaches this computer.
+pub fn is_unspecified_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => { let o = v4.octets(); o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0 }
+        .V6(v6) => {
+            let b = v6.octets()
+            if ipv4_mapped_v6(b) is .Some(o) { o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0 } else { is_unspecified_v6(b) }
+        }
+    }
+}
+
+fn is_localhost_name(h: str) -> bool { h == "localhost" || h.ends_with(".localhost") }
+
+/// Non-public IPv4: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 224/4, 240/4.
+pub fn is_private_v4(o: [u8; 4]) -> bool {
+    o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+        || (o[0] == 192 && o[1] == 168)
+        || o[0] >= 224
+}
+
+pub fn is_loopback_v4(o: [u8; 4]) -> bool { o[0] == 127 }
+
+pub fn ipv4_mapped_v6(b: [u8; 16]) -> Option<[u8; 4]> {
+    for i in 0..10 { if b[i] != 0 { return .None } }
+    if b[10] != 255 || b[11] != 255 { return .None }
+    .Some([b[12], b[13], b[14], b[15]])
+}
+
+pub fn is_unspecified_v6(b: [u8; 16]) -> bool {
+    for i in 0..16 { if b[i] != 0 { return false } }
+    true
+}
+
+pub fn is_loopback_v6(b: [u8; 16]) -> bool {
+    for i in 0..15 { if b[i] != 0 { return false } }
+    b[15] == 1
+}
+
+/// Non-public IPv6: ::/128, ::1/128, fe80::/10, fc00::/7, ff00::/8, and private IPv4 mapped into ::ffff:0:0/96.
+pub fn is_private_v6(b: [u8; 16]) -> bool {
+    if is_unspecified_v6(b) || is_loopback_v6(b) { return true }
+    if b[0] == 254 && b[1] >= 128 && b[1] <= 191 { return true }
+    if b[0] == 252 || b[0] == 253 { return true }
+    if b[0] == 255 { return true }
+    if ipv4_mapped_v6(b) is .Some(v4) { return is_private_v4(v4) }
+    false
+}
+
+pub fn is_private_ip(ip: std.sys.IpAddr) -> bool {
+    match ip { .V4(v4) => is_private_v4(v4.octets()), .V6(v6) => is_private_v6(v6.octets()) }
+}
+
+pub fn is_loopback_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_loopback_v4(v4.octets()),
+        .V6(v6) => {
+            let b = v6.octets()
+            if is_loopback_v6(b) { return true }
+            if ipv4_mapped_v6(b) is .Some(v4) { is_loopback_v4(v4) } else { false }
+        }
+    }
+}
+
+fn same_ip_for_deny(a: std.sys.IpAddr, b: std.sys.IpAddr) -> bool {
+    if a == b { return true }
+    match a {
+        .V4(v4) => match b {
+            .V6(v6) => if ipv4_mapped_v6(v6.octets()) is .Some(m) { m == v4.octets() } else { false },
+            _ => false,
+        },
+        .V6(v6) => match b {
+            .V4(v4) => if ipv4_mapped_v6(v6.octets()) is .Some(m) { m == v4.octets() } else { false },
+            _ => false,
+        },
+    }
+}
+
+/// Lowercase ASCII, drop one trailing dot, and check it is a sane DNS name or IPv6 literal.
+pub fn normalize_host(h: str) -> Option<str> {
+    let n = h.len()
+    if n == 0 || n > 254 { return .None }
+    if h.contains(":") {
+        let .Some(b) = parse_ipv6(h) else { return .None }
+        return .Some(std.sys.Ipv6Addr.from_octets(b).text())
+    }
+    let dot: u8 = '.'
+    let dash: u8 = '-'
+    let end = if h.byte(n - 1) == dot { n - 1 } else { n }
+    if end == 0 || end > 253 { return .None }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let label: u64 = 0
+    for i in 0..end {
+        let b = h.byte(i)
+        if b == dot {
+            if label == 0 { return .None }
+            label = 0
+            out.push_byte(b)
+        } else if std.text.is_ascii_upper(b) {
+            label += 1
+            out.push_byte(b + 32)
+        } else if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == dash {
+            label += 1
+            out.push_byte(b)
+        } else {
+            return .None
+        }
+        if label > 63 { return .None }
+    }
+    if label == 0 { return .None }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// `*.x.com` matches x.com and any name ending in .x.com (on a label boundary). Otherwise exact.
+pub fn host_matches(pattern: str, host: str) -> bool {
+    if pattern.starts_with("*.") {
+        let apex: view str = pattern[2..pattern.len()]
+        let dotted: view str = pattern[1..pattern.len()]
+        host == apex || host.ends_with(dotted)
+    } else {
+        host == pattern
+    }
+}
+
+pub fn app_matches(rule_app: str, app: str) -> bool { rule_app == "*" || rule_app == app }
+
+/// Loopback, LAN, CGNAT, link-local, multicast, reserved, non-public IPv6, and `localhost`.
+/// These never pass on shield alone.
+pub fn is_private_host(h: str) -> bool {
+    let .Some(n) = normalize_host(h) else { return false }
+    if n == "localhost" || n.ends_with(".localhost") { return true }
+    if parse_ip(n) is .Some(ip) { return is_private_ip(ip) }
+    false
+}
+
+/// Strict loopback host: `localhost`, standard `127.x.x.x`, or `::1`.
+pub fn is_loopback(h: str) -> bool {
+    let .Some(n) = normalize_host(h) else { return false }
+    if n == "localhost" { return true }
+    if parse_ip_strict(n) is .Some(ip) { return is_loopback_ip(ip) }
+    false
+}
+
+/// True when a deny rule matches `app` and `host` (by name/wildcard or by parsed IP bytes).
+pub fn is_denied(p: Policy, app: str, host: str) -> bool {
+    let .Some(h) = normalize_host(host) else { return true }
+    let hip = parse_ip(h)
+    for r in p.rules {
+        if !r.allow && app_matches(r.app, app) {
+            if host_matches(r.host, h) { return true }
+            if hip is .Some(a) {
+                if parse_ip(r.host) is .Some(b) {
+                    if same_ip_for_deny(a, b) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The host-level decision (ignoring port and private-address gating).
+pub fn decide(p: Policy, app: str, host: str) -> Verdict {
+    let mode = mode_for(p, app)
+    if mode == .Offline { return .Deny }
+    if mode == .Off { return .Allow }
+    let .Some(h) = normalize_host(host) else { return .Deny }
+    let allowed = false
+    for r in p.rules {
+        if app_matches(r.app, app) && host_matches(r.host, h) {
+            if !r.allow { return .Deny }
+            allowed = true
+        }
+    }
+    if allowed || mode == .Shield { .Allow } else { .Deny }
+}
+
+/// A `local APP PORT` rule lets the box reach that port on this machine's loopback (for example an app's own helper server).
+pub fn local_ok(p: Policy, app: str, host: str, port: u16) -> bool {
+    let .Some(h) = normalize_host(host) else { return false }
+    if !is_loopback(h) { return false }
+    for l in p.locals { if app_matches(l.app, app) && l.port == port { return true } }
+    false
+}
+
+/// True when an explicit `allow APP PRIVATE_IP [PORT]` rule opens this private IP and port.
+/// Four-field allows match strict IP literals; old three-field allows match their exact listed spelling.
+pub fn private_allow_ok(p: Policy, app: str, h: str, ip: std.sys.IpAddr, port: u16) -> bool {
+    for r in p.rules {
+        if r.allow && app_matches(r.app, app) && (r.port == 0 || r.port == port) {
+            if r.port > 0 {
+                if parse_ip_strict(h) is .Some(hip) {
+                    if parse_ip_strict(r.host) is .Some(rip) {
+                        if hip == ip && rip == ip { return true }
+                    }
+                }
+            } else if r.host == h {
+                if parse_ip(r.host) is .Some(rip) {
+                    if rip == ip { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// An address a "public only" SSH rule may reach: neither private nor reserved.
+pub fn is_public_ip(ip: std.sys.IpAddr) -> bool { !is_private_ip(ip) && !is_ssh_forbidden_ip(ip) }
+
+/// True when an `ssh` rule matches `(app, host)` on port 22.
+pub fn ssh_rule_matches(p: Policy, app: str, host: str, port: u16) -> bool {
+    if port != 22 { return false }
+    let .Some(h) = normalize_host(host) else { return false }
+    let hip = parse_ip_strict(h)
+    for r in p.ssh_rules {
+        if r.app != app { continue }
+        if r.is_ip_only {
+            if hip is .Some(a) {
+                if r.ip is .Some(b) {
+                    if a == b { return true }
+                }
+            }
+        } else if r.host == h {
+            return true
+        }
+    }
+    false
+}
+
+/// True when this connection is opened by an `ssh` rule (and therefore requires the SSH banner check).
+pub fn is_ssh_opened(p: Policy, app: str, host: str, port: u16) -> bool {
+    let mode = mode_for(p, app)
+    if mode == .Offline || mode == .Off { return false }
+    let .Some(h) = normalize_host(host) else { return false }
+    if is_denied(p, app, h) { return false }
+    ssh_rule_matches(p, app, h, port)
+}
+
+/// All pinned IPs from `ssh APP NAME IP` (on port 22) and `allow APP NAME IP PORT` for `(app, host, port)`.
+pub fn pinned_ips_for(p: Policy, app: str, host: str, port: u16) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = []
+    let .Some(h) = normalize_host(host) else { return out }
+    if port == 22 {
+        for r in p.ssh_rules {
+            if !r.is_ip_only && r.app == app && r.host == h {
+                if r.ip is .Some(ip) { out.push(ip) }
+            }
+        }
+    }
+    for pa in p.pinned_allows {
+        if pa.app == app && pa.host == h && pa.port == port { out.push(pa.ip) }
+    }
+    out
+}
+
+pub fn has_pinned_rule(p: Policy, app: str, host: str, port: u16) -> bool {
+    pinned_ips_for(p, app, host, port).len() > 0
+}
+
+fn has_public_ssh_rule(p: Policy, app: str, h: str, port: u16) -> bool {
+    if port != 22 { return false }
+    for r in p.ssh_rules {
+        if !r.is_ip_only && r.ip.is_none() && r.app == app && r.host == h { return true }
+    }
+    false
+}
+
+fn bare_ip_ssh_ok(p: Policy, app: str, h: str, ip: std.sys.IpAddr, port: u16) -> bool {
+    if port != 22 || is_ssh_forbidden_ip(ip) { return false }
+    let .Some(hip) = parse_ip_strict(h) else { return false }
+    if hip != ip { return false }
+    for r in p.ssh_rules {
+        if r.is_ip_only && r.app == app {
+            if r.ip is .Some(rip) {
+                if rip == ip { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `allow APP IP PORT` for exactly this address and port.
+fn address_rule(p: Policy, app: str, h: str, port: u16) -> bool {
+    let .Some(ip) = parse_ip_strict(h) else { return false }
+    for r in p.rules {
+        if r.allow && r.port == port && app_matches(r.app, app) {
+            if parse_ip_strict(r.host) is .Some(rip) { if rip == ip { return true } }
+        }
+    }
+    false
+}
+
+/// The gate's request-level check: Offline refuses everything, Off permits everything,
+/// deny beats local, ssh and allow, private hosts need `local`, `ssh` or an explicit private-IP `allow`.
+pub fn decide_port(p: Policy, app: str, host: str, port: u16) -> Verdict {
+    let mode = mode_for(p, app)
+    if mode == .Offline { return .Deny }
+    if mode == .Off { return .Allow }
+    let .Some(h) = normalize_host(host) else { return .Deny }
+    if is_denied(p, app, h) { return .Deny }
+    let pins = pinned_ips_for(p, app, h, port)
+    if pins.len() > 0 {
+        for pin in pins {
+            if !is_ssh_forbidden_ip(pin) && !is_denied(p, app, ip_text(pin)) { return .Allow }
+        }
+        return .Deny
+    }
+    if port == 22 {
+        if parse_ip_strict(h) is .Some(hip) {
+            if bare_ip_ssh_ok(p, app, h, hip, port) { return .Allow }
+        } else if has_public_ssh_rule(p, app, h, port) {
+            return if is_private_host(h) { .Deny } else { .Allow }
+        }
+    }
+    if is_private_host(h) {
+        if local_ok(p, app, h, port) { return .Allow }
+        if parse_ip(h) is .Some(hip) {
+            if private_allow_ok(p, app, h, hip, port) { return .Allow }
+        }
+        return .Deny
+    }
+    // A bare public address names no site, so only a rule for that address and port opens it.
+    if parse_ip(h).is_some() { return if address_rule(p, app, h, port) { .Allow } else { .Deny } }
+    if mode == .Shield { return .Allow }
+    for r in p.rules {
+        if r.allow && app_matches(r.app, app) && (r.port == 0 || r.port == port) {
+            if host_matches(r.host, h) { return .Allow }
+        }
+    }
+    .Deny
+}
+
+/// The gate's connect-time check on a concrete resolved IP address right before `Net.connect`.
+/// A pinned rule dials only its pinned address. An allow for a hostname or wildcard never opens a private address;
+/// `local` never opens a non-loopback address or another DNS name.
+pub fn decide_resolved_ip(p: Policy, app: str, req_host: str, resolved: std.sys.IpAddr, port: u16) -> Verdict {
+    let mode = mode_for(p, app)
+    if mode == .Offline { return .Deny }
+    if mode == .Off { return .Allow }
+    let .Some(h) = normalize_host(req_host) else { return .Deny }
+    if is_denied(p, app, h) { return .Deny }
+    if is_denied(p, app, ip_text(resolved)) { return .Deny }
+    let pins = pinned_ips_for(p, app, h, port)
+    if pins.len() > 0 {
+        if is_ssh_forbidden_ip(resolved) { return .Deny }
+        for pin in pins {
+            if pin == resolved { return .Allow }
+        }
+        return .Deny
+    }
+    if port == 22 {
+        if bare_ip_ssh_ok(p, app, h, resolved, port) { return .Allow }
+        if has_public_ssh_rule(p, app, h, port) {
+            return if is_public_ip(resolved) { .Allow } else { .Deny }
+        }
+    }
+    if is_private_host(h) && !is_private_ip(resolved) { return .Deny }
+    if is_private_ip(resolved) {
+        if is_loopback_ip(resolved) && local_ok(p, app, h, port) { return .Allow }
+        if private_allow_ok(p, app, h, resolved, port) { return .Allow }
+        return .Deny
+    }
+    decide_port(p, app, h, port)
+}
+
+/// True when the gate would let `app` reach `ip` on port 22 by asking for `req` (a name or the address).
+pub fn can_reach(p: Policy, app: str, req: str, ip: std.sys.IpAddr) -> bool {
+    decide_port(p, app, req, 22) == .Allow && decide_resolved_ip(p, app, req, ip, 22) == .Allow
+}
+
+/// `can_reach` by any of the addresses themselves, or by any of the names resolving to them.
+pub fn can_reach_any(p: Policy, app: str, names: Vec<str>, ips: Vec<std.sys.IpAddr>) -> bool {
+    for ip in ips {
+        if can_reach(p, app, ip_text(ip), ip) { return true }
+        for n in names { if can_reach(p, app, n, ip) { return true } }
+    }
+    false
+}
+
+/// The lines of a rules file that on their own let `app` into the device, as written.
+pub fn lines_opening(text: str, app: str, names: Vec<str>, ips: Vec<std.sys.IpAddr>) -> Vec<str> {
+    let out: Vec<str> = []
+    let p = parse_rules(text) ?? Policy.empty()
+    if mode_for(p, app) == .Off {
+        for line in text.lines() {
+            let w = split_words(line.trim())
+            if w.len() == 3 && w[0] == "mode" && (w[1] == app || w[1] == "*") && w[2] == "off" { out.push(line.trim()) }
+        }
+        return out
+    }
+    let base = ""
+    for line in text.lines() {
+        let w = split_words(line.trim())
+        if w.len() > 0 && (w[0] == "mode" || w[0] == "deny" || w[0] == "no-blocklist") { base.push(line); base.push("\n") }
+    }
+    base.push("no-blocklist\n")
+    for line in text.lines() {
+        let t = line.trim()
+        let w = split_words(t)
+        if w.len() == 0 || t.starts_with("#") || w[0] == "mode" || w[0] == "deny" || w[0] == "no-blocklist" { continue }
+        let one = base.clone()
+        one.push(t)
+        let q = parse_rules(one) ?? Policy.empty()
+        if can_reach_any(q, app, names, ips) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The first label of a device's full name, unless it could be read as something else.
+pub fn short_device_name(full: str) -> Option<str> {
+    let parts = full.split(".")
+    if parts.len() < 2 { return .None }
+    let s = parts[0].clone()
+    if s.is_empty() || is_localhost_name(s) || parse_ipv4_any(s).is_some() { return .None }
+    .Some(s)
+}
+
+/// `allow APP PUBLIC_IP` without a port, which opens nothing: a bare public address needs its port.
+pub fn portless_public_allows(p: Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.rules {
+        if r.allow && r.port == 0 {
+            if parse_ip(r.host) is .Some(ip) { if !is_private_ip(ip) { out.push("allow ${r.app} ${r.host}") } }
+        }
+    }
+    out
+}
+
+/// Old-style `allow APP PRIVATE_IP` rules (without a port) that open every port on a private address.
+pub fn broad_private_allows(p: Policy) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for r in p.rules {
+        if r.allow && r.port == 0 {
+            if parse_ip(r.host) is .Some(ip) {
+                if is_private_ip(ip) {
+                    out.push(Rule { allow: true, app: r.app.clone(), host: r.host.clone(), port: 0 })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_pattern(w: str) -> Option<str> {
+    if w.starts_with("*.") {
+        let rest: view str = w[2..w.len()]
+        if rest.contains(":") { return .None }
+        let .Some(n) = normalize_host(rest.to_owned()) else { return .None }
+        let out = "*."
+        out.push(n)
+        .Some(out)
+    } else {
+        normalize_host(w)
+    }
+}
+
+pub fn split_words(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (t.byte(i) == 32 || t.byte(i) == 9) { i += 1 }
+        let start = i
+        while i < n && t.byte(i) != 32 && t.byte(i) != 9 { i += 1 }
+        if i > start {
+            let w: view str = t[start..i]
+            out.push(w.to_owned())
+        }
+    }
+    out
+}
+
+/// Parse a whole rules file. Any bad line, empty file, or missing blocklist (without `no-blocklist`) fails the whole file.
+pub fn parse_rules(text: str) -> Policy fails { BadRule } {
+    let rules: Vec<Rule> = []
+    let modes: Vec<AppMode> = []
+    let default_mode = Mode.Shield
+    let locals: Vec<LocalPort> = []
+    let ssh_rules: Vec<SshRule> = []
+    let pinned_allows: Vec<PinnedAllow> = []
+    let logins: Vec<Login> = []
+    let devices: Vec<DeviceRule> = []
+    let no_blocklist = false
+    let has_deny = false
+    let directives: u64 = 0
+    let lines = text.lines()
+    let no: u64 = 0
+    for line in lines {
+        no += 1
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let words = split_words(t)
+        if words.len() == 1 && words[0] == "no-blocklist" {
+            no_blocklist = true
+            directives += 1
+            continue
+        }
+        if words[0] == "token" {
+            if (words.len() != 3 && words.len() != 4) || !is_known_app(words[1]) || words[2] != "github.com" { fail BadRule { line: no, kind: .Syntax } }
+            let scope = if words.len() == 4 { login_lower(words[3]) } else { "" }
+            if !valid_scope(scope) { fail BadRule { line: no, kind: .Syntax } }
+            logins.push(Login { app: words[1].clone(), scope })
+            directives += 1
+            continue
+        }
+        if words[0] == "device" {
+            if words.len() != 3 && words.len() != 4 { fail BadRule { line: no, kind: .Syntax } }
+            let app = words[1].clone()
+            if app.is_empty() || app == "*" { fail BadRule { line: no, kind: .Syntax } }
+            let name = ""
+            if words.len() == 4 {
+                if words[2].starts_with("*.") || parse_ip(words[2]).is_some() { fail BadRule { line: no, kind: .Syntax } }
+                let .Some(n) = normalize_host(words[2].clone()) else { fail BadRule { line: no, kind: .Syntax } }
+                if is_localhost_name(n) { fail BadRule { line: no, kind: .Syntax } }
+                name = n
+            }
+            let .Some(ip) = parse_ip_strict(words[words.len() - 1]) else { fail BadRule { line: no, kind: .Syntax } }
+            if is_ssh_forbidden_ip(ip) { fail BadRule { line: no, kind: .Syntax } }
+            if !name.is_empty() {
+                ssh_rules.push(SshRule { app: app.clone(), host: name.clone(), ip: .Some(ip), is_ip_only: false, from_device: true })
+                if short_device_name(name) is .Some(s) {
+                    ssh_rules.push(SshRule { app: app.clone(), host: s, ip: .Some(ip), is_ip_only: false, from_device: true })
+                }
+            }
+            ssh_rules.push(SshRule { app: app.clone(), host: ip_text(ip), ip: .Some(ip), is_ip_only: true, from_device: true })
+            devices.push(DeviceRule { app, name, ip })
+            directives += 1
+            continue
+        }
+        if words.len() == 5 && words[0] == "allow" {
+            let app = words[1].clone()
+            if app.is_empty() || app == "*" { fail BadRule { line: no, kind: .Syntax } }
+            if words[2].starts_with("*.") || parse_ip(words[2]).is_some() { fail BadRule { line: no, kind: .Syntax } }
+            let .Some(host) = normalize_host(words[2].clone()) else { fail BadRule { line: no, kind: .Syntax } }
+            if is_localhost_name(host) { fail BadRule { line: no, kind: .Syntax } }
+            let .Some(ip) = parse_ip_strict(words[3]) else { fail BadRule { line: no, kind: .Syntax } }
+            if is_ssh_forbidden_ip(ip) { fail BadRule { line: no, kind: .Syntax } }
+            let port = std.num.parse_u64(words[4]) ?? 0
+            if port == 0 || port > 65535 { fail BadRule { line: no, kind: .Syntax } }
+            pinned_allows.push(PinnedAllow { app, host, ip, port: port.to_u16() })
+            directives += 1
+            continue
+        }
+        if words.len() == 4 && words[0] == "ssh" {
+            let app = words[1].clone()
+            if app.is_empty() || app == "*" { fail BadRule { line: no, kind: .Syntax } }
+            if words[2].starts_with("*.") || parse_ip(words[2]).is_some() { fail BadRule { line: no, kind: .Syntax } }
+            let .Some(host) = normalize_host(words[2].clone()) else { fail BadRule { line: no, kind: .Syntax } }
+            if is_localhost_name(host) { fail BadRule { line: no, kind: .Syntax } }
+            let .Some(ip) = parse_ip_strict(words[3]) else { fail BadRule { line: no, kind: .Syntax } }
+            if is_ssh_forbidden_ip(ip) { fail BadRule { line: no, kind: .Syntax } }
+            ssh_rules.push(SshRule { app, host, ip: .Some(ip), is_ip_only: false, from_device: false })
+            directives += 1
+            continue
+        }
+        if words.len() == 4 && words[0] == "allow" {
+            let app = words[1].clone()
+            if app.is_empty() { fail BadRule { line: no, kind: .Syntax } }
+            let .Some(ip) = parse_ip_strict(words[2]) else { fail BadRule { line: no, kind: .Syntax } }
+            let port = std.num.parse_u64(words[3]) ?? 0
+            if port == 0 || port > 65535 { fail BadRule { line: no, kind: .Syntax } }
+            rules.push(Rule { allow: true, app, host: ip_text(ip), port: port.to_u16() })
+            directives += 1
+            continue
+        }
+        if words.len() != 3 { fail BadRule { line: no, kind: .Syntax } }
+        if words[0] == "ssh" {
+            let app = words[1].clone()
+            if app.is_empty() || app == "*" { fail BadRule { line: no, kind: .Syntax } }
+            if words[2].starts_with("*.") { fail BadRule { line: no, kind: .Syntax } }
+            if parse_ip_strict(words[2]) is .Some(ip) {
+                if is_ssh_forbidden_ip(ip) { fail BadRule { line: no, kind: .Syntax } }
+                ssh_rules.push(SshRule { app, host: ip_text(ip), ip: .Some(ip), is_ip_only: true, from_device: false })
+                directives += 1
+                continue
+            }
+            if parse_ip(words[2]).is_some() { fail BadRule { line: no, kind: .Syntax } }
+            let .Some(host) = normalize_host(words[2].clone()) else { fail BadRule { line: no, kind: .Syntax } }
+            if is_localhost_name(host) { fail BadRule { line: no, kind: .Syntax } }
+            ssh_rules.push(SshRule { app, host, ip: .None, is_ip_only: false, from_device: false })
+            directives += 1
+            continue
+        }
+        if words[0] == "mode" {
+            let .Some(m) = parse_mode(words[2].clone()) else { fail BadRule { line: no, kind: .Syntax } }
+            if words[1] == "*" { default_mode = m } else { modes.push(AppMode { app: words[1].clone(), mode: m }) }
+            directives += 1
+            continue
+        }
+        if words[0] == "local" {
+            let port = std.num.parse_u64(words[2]) ?? 0
+            if port == 0 || port > 65535 || words[1].is_empty() { fail BadRule { line: no, kind: .Syntax } }
+            locals.push(LocalPort { app: words[1].clone(), port: port.to_u16() })
+            directives += 1
+            continue
+        }
+        let allow = if words[0] == "allow" { true } else if words[0] == "deny" { false } else { fail BadRule { line: no, kind: .Syntax } }
+        let app = words[1].clone()
+        if app.is_empty() { fail BadRule { line: no, kind: .Syntax } }
+        let .Some(host) = parse_pattern(words[2].clone()) else { fail BadRule { line: no, kind: .Syntax } }
+        if !allow { has_deny = true }
+        rules.push(Rule { allow, app, host, port: 0 })
+        directives += 1
+    }
+    if directives == 0 { fail BadRule { line: 0, kind: .Empty } }
+    if !has_deny && !no_blocklist { fail BadRule { line: 0, kind: .NoBlocklist } }
+    Policy { rules, modes, default_mode, locals, ssh_rules, pinned_allows, devices, logins, no_blocklist }
+}
+
+/// Reload: the new file replaces the old rules only if every line parses. Otherwise keep the old rules.
+pub fn reload(move current: Policy, text: str) -> Policy {
+    try { parse_rules(text)? } catch { BadRule { .. } => current }
+}
+
+/// Set one app's mode in a rules file's text: replaces its `mode` line, or adds one. Other lines stay as they are.
+pub fn set_mode(text: str, app: str, mode: Mode) -> str {
+    let name = match mode { .Shield => "shield", .Strict => "strict", .Offline => "offline", .Off => "off" }
+    let out = ""
+    let done = false
+    for line in text.lines() {
+        let words = split_words(line.trim())
+        if words.len() == 3 && words[0] == "mode" && words[1] == app {
+            if !done { out.push("mode $app $name\n"); done = true }
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if !done { out.push("mode $app $name\n") }
+    out
+}
+
+pub struct DeviceUpdate {
+    pub text: str,
+    pub changed: bool,
+    pub replaced_ips: Vec<std.sys.IpAddr>,
+}
+
+/// The parsed `device` line, or None for any other line.
+fn device_line(line: str) -> Option<DeviceRule> {
+    let w = split_words(line.trim())
+    if (w.len() != 3 && w.len() != 4) || w[0] != "device" { return .None }
+    let name = if w.len() == 4 { normalize_host(w[2].clone()) ?? "" } else { "" }
+    let .Some(ip) = parse_ip_strict(w[w.len() - 1]) else { return .None }
+    .Some(DeviceRule { app: w[1].clone(), name, ip })
+}
+
+/// Text without the `device` lines `drop` picks. Every other line stays byte for byte.
+fn without_device_lines(text: str, drop: Vec<u64>) -> str {
+    let out = ""
+    let lines = text.lines()
+    let ended_nl = text.ends_with("\n")
+    for i in 0..lines.len() {
+        if drop.contains(i) { continue }
+        out.push(lines[i])
+        if i + 1 < lines.len() || ended_nl { out.push("\n") }
+    }
+    out
+}
+
+/// Approve one device: writes `device APP NAME IP` (`device APP IP` when `name` is empty), replacing only
+/// the line for the same app and full name. Lines the user wrote are never touched. When the line is
+/// already there, returns `text` unchanged byte for byte.
+pub fn add_device_rule(text: str, app: str, name: str, ip: std.sys.IpAddr) -> DeviceUpdate {
+    let want = normalize_host(name) ?? ""
+    let same: Vec<u64> = []
+    let replaced_ips: Vec<std.sys.IpAddr> = []
+    let current = false
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let .Some(d) = device_line(lines[i]) else { continue }
+        if d.app != app || d.name != want || (want.is_empty() && d.ip != ip) { continue }
+        same.push(i)
+        if d.ip == ip { current = true } else if !replaced_ips.contains(d.ip) { replaced_ips.push(d.ip) }
+    }
+    if current && replaced_ips.len() == 0 { return DeviceUpdate { text: text.clone(), changed: false, replaced_ips } }
+    let out = without_device_lines(text, same)
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    let ips = ip_text(ip)
+    if want.is_empty() { out.push("device $app $ips\n") } else { out.push("device $app $want $ips\n") }
+    DeviceUpdate { text: out, changed: true, replaced_ips }
+}
+
+/// Remove the `device` lines for `app` that match by full name or by address. Never touches any other
+/// line. `replaced_ips` lists the addresses the removed lines held.
+pub fn remove_device_rules(text: str, app: str, names: Vec<str>, ips: Vec<std.sys.IpAddr>) -> DeviceUpdate {
+    let norm: Vec<str> = []
+    for raw in names {
+        if normalize_host(raw) is .Some(h) { norm.push(h) }
+    }
+    let drop: Vec<u64> = []
+    let held: Vec<std.sys.IpAddr> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let .Some(d) = device_line(lines[i]) else { continue }
+        if d.app != app { continue }
+        if (!d.name.is_empty() && norm.contains(d.name)) || ips.contains(d.ip) {
+            drop.push(i)
+            if !held.contains(d.ip) { held.push(d.ip) }
+        }
+    }
+    if drop.len() == 0 { return DeviceUpdate { text: text.clone(), changed: false, replaced_ips: held } }
+    DeviceUpdate { text: without_device_lines(text, drop), changed: true, replaced_ips: held }
+}

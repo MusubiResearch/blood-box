@@ -1,0 +1,60 @@
+namespace fwgui
+
+pub const PAGE_LOGINS: u64 = 7
+
+fn logins_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    title(mut v, p, "t", "GitHub logins")
+    if s.boxed { sub(mut v, p, "outside", "Choose logins outside the box from your desktop."); return }
+    if !(s.rules is .Good) { sub(mut v, p, "missing", "Repair the rules file before changing logins."); return }
+    sub(mut v, p, "risk", "Access includes pushes. To limit access to one repository, use bloodfw allow-login APP github.com repo:OWNER/NAME.")
+    let first = start_of(s, f)
+    let apps = known()
+    for i in first..apps.len() {
+        if i >= first + page_size(s, f) { break }
+        let app = apps[i].clone()
+        let scopes = fw.login_scopes(s.policy, app)
+        let enabled = scopes.len() > 0
+        let status = if !enabled { "Off" } else if scopes.contains("") { "All repositories" } else { "${scopes.len()} scopes" }
+        let uses = if i < s.login_counts.len() { "${s.login_counts[i]} requests today" } else { "No activity data" }
+        v.row("login-$app", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                say(mut v, "app", display_name(app), 14.0, BOLD, p.text)
+                sub(mut v, p, "status", "$status · $uses")
+            }
+            v.spacer("sp", .Fill, .Hug)
+            if enabled { button(mut v, p, "off", "Remove all", .Plain, Msg.Login { ix: i, allow: false }) }
+            else if s.open == app {
+                button(mut v, p, "yes", "Confirm all repos", .Danger, Msg.Login { ix: i, allow: true })
+                button(mut v, p, "no", "Cancel", .Plain, Msg.AskLogin { ix: apps.len() })
+            } else { button(mut v, p, "on", "Allow all…", .Plain, Msg.AskLogin { ix: i }) }
+        }
+    }
+    pager(s, mut v, p, f, "Previous", "Next")
+}
+
+fn save_login(mut g: Gui, ix: u64, allow: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if g.boxed || g.page != PAGE_LOGINS || ix >= known().len() { return }
+    let app = known()[ix].clone()
+    if allow && g.open != app { return }
+    g.open = ""
+    let saved = edit_rules(g.rules_path) { text =>
+        let p = fw.parse_rules(text) ?? fw.Policy.empty()
+        if allow && fw.login_scopes(p, app).len() > 0 { .None } else { .Some(fw.edit_login(text, app, "", allow)) }
+    }
+    g.note_bad = !(saved is .Done || saved is .Same)
+    g.note = if g.note_bad { save_problem(saved, g.rules_path) } else if allow { "Restart ${display_name(app)} to use GitHub." } else { "GitHub login removed for ${display_name(app)}." }
+    reload(mut g)
+}
+
+fn login_counts(path: str, day: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let counts: Vec<u64> = []
+    let .Some(lines) = read_text(path) else { return counts }
+    let apps = known()
+    for _ in apps { counts.push(0) }
+    for line in lines.lines() {
+        let w = fw.split_words(line)
+        if w.len() != 6 || w[2] != "github.com" || w[5] != "allow" || (std.num.parse_u64(w[0]) ?? 0) < day { continue }
+        for i in 0..apps.len() { if w[1] == apps[i] { counts[i] += 1 } }
+    }
+    counts
+}

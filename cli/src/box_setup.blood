@@ -1,0 +1,594 @@
+/// `bloodfw box-setup APP`: creates the lasting private home (mode 0700), optionally copies safe
+/// settings, instructions, skills, and Git name/email (following symlinks and reporting everything
+/// left out), optionally copies old conversations (separate default-No prompt), and optionally
+/// registers runnable read-only tool folders (never sharing folders with login files).
+/// Never modifies anything in the user's real home.
+namespace bloodfw
+
+/// Extracts only `user.name` and `user.email` from a `.gitconfig` text (never credentials or hooks).
+pub fn extract_git_identity(gitconfig: str) -> (Option<str>, Option<str>) {
+    let in_user = false
+    let name: Option<str> = .None
+    let email: Option<str> = .None
+    for raw in gitconfig.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let low = ascii_lower(line)
+            in_user = low == "[user]"
+            continue
+        }
+        if !in_user { continue }
+        let eq = line.find("=") catch { NotFound => continue }
+        let k_v: view str = line[0..eq]
+        let v_v: view str = line[eq + 1..line.len()]
+        let k = ascii_lower(k_v.to_owned().trim())
+        let v = v_v.to_owned().trim()
+        if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 {
+            let inner: view str = v[1..v.len() - 1]
+            v = inner.to_owned()
+        }
+        if k == "name" && !v.is_empty() { name = .Some(v) }
+        else if k == "email" && !v.is_empty() { email = .Some(v) }
+    }
+    (name, email)
+}
+
+/// Formats a minimal `.gitconfig` containing only `[user]` name and email.
+pub fn format_minimal_gitconfig(name: Option<str>, email: Option<str>) -> str {
+    if name.is_none() && email.is_none() { return "" }
+    let out = "[user]\n"
+    if name is .Some(n) { out.push("\tname = $n\n") }
+    if email is .Some(e) { out.push("\temail = $e\n") }
+    out
+}
+
+/// True if a filename looks like a login, key, token, or secret file that must never be copied or shared.
+pub fn is_secret_filename(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == ".env" || low.starts_with(".env.") || low == ".netrc" || low == "credentials"
+        || low.starts_with("credentials.") || low.contains("auth") || low.contains("cred")
+        || low.contains("secret") || low.contains("token") || low.contains("password")
+        || low.ends_with(".pem") || low.ends_with(".key") || low.ends_with(".p12")
+        || low.ends_with(".sqlite") || low.ends_with(".db")
+}
+
+/// Scans a directory up to depth 3 for any file whose name looks like a login/secret.
+/// Returns the relative filename if found (never reads contents).
+pub fn find_secret_in_dir(dir: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > 3 { return .None }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        if is_secret_filename(e.name) { return .Some(e.name.clone()) }
+        let p = "$dir/${e.name}"
+        if (try std.sys.Fs.stat(p)).ok() is .Some(st) {
+            if st.kind == .Dir {
+                if find_secret_in_dir(p, depth + 1) is .Some(hit) {
+                    return .Some("${e.name}/$hit")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// True if a key name contains KEY, TOKEN, SECRET, PASSWORD, or AUTH (case-insensitive).
+pub fn is_secret_key_name(key: str) -> bool {
+    let low = ascii_lower(key)
+    if low.contains("authoriz") || low.contains("authoris") { return true }
+    // Harmless words that hold "key" or "auth".
+    for w in ["author", "keyword", "keyboard", "keybinding", "keymap", "hotkey"] { low = low.replace(w, "") }
+    low.contains("key") || low.contains("token") || low.contains("secret")
+        || low.contains("password") || low.contains("auth") || low.contains("credential") || low.contains("bearer")
+}
+
+/// True if a JSON or TOML value string is empty/unset (empty quotes, null, false, empty object/array).
+fn is_empty_setting_value(raw_val: str) -> bool {
+    let v = raw_val.trim()
+    // Strip trailing comma in JSON lines.
+    if v.ends_with(",") {
+        let sub: view str = v[0..v.len() - 1]
+        v = sub.to_owned().trim()
+    }
+    v.is_empty() || v == "\"\"" || v == "''" || v == "null" || v == "false" || v == "{}" || v == "[]"
+}
+
+/// True if `text` contains a URL with an embedded login/userinfo part (e.g. `https://user:pass@host`).
+pub fn has_url_with_login(text: str) -> bool {
+    let pos: u64 = 0
+    while pos < text.len() {
+        let found = text.find_from("://", pos) catch { NotFound => return false }
+        let i = found + 3
+        let saw_non_empty = false
+        while i < text.len() {
+            let b = text.byte(i)
+            // End of authority: '/', '?', '#', whitespace, quotes, or brackets.
+            if b == 47 || b == 63 || b == 35 || b == 32 || b == 9 || b == 10 || b == 13
+                || b == 34 || b == 39 || b == 44 || b == 125 || b == 93 {
+                break
+            }
+            if b == 64 && saw_non_empty { return true }
+            saw_non_empty = true
+            i += 1
+        }
+        pos = found + 3
+    }
+    false
+}
+
+/// Inspects a JSON or TOML settings file and returns the list of reasons (key names or patterns,
+/// NEVER values) why it must be left out. Empty list means safe to offer.
+pub fn find_secret_reasons(text: str, is_json: bool) -> Vec<str> {
+    let reasons: Vec<str> = []
+    for r in plain_secret_reasons(text) { reasons.push(r.clone()) }
+    if secret_words(text) { reasons.push("login option or header") }
+    if has_url_with_login(text) {
+        reasons.push("URL with embedded login")
+    }
+    if is_json {
+        // Scan all `"key": value` pairs across JSON (including compact or nested `env` blocks).
+        let i: u64 = 0
+        let n = text.len()
+        while i < n {
+            if text.byte(i) != 34 { i += 1; continue }
+            let start = i + 1
+            let j = start
+            while j < n {
+                if text.byte(j) == 92 && j + 1 < n { j += 2; continue }
+                if text.byte(j) == 34 { break }
+                j += 1
+            }
+            if j >= n { break }
+            let key_v: view str = text[start..j]
+            let key = key_v.to_owned()
+            let k = j + 1
+            while k < n && (text.byte(k) == 32 || text.byte(k) == 9 || text.byte(k) == 10 || text.byte(k) == 13) { k += 1 }
+            if k < n && text.byte(k) == 58 {
+                let vstart = k + 1
+                while vstart < n && (text.byte(vstart) == 32 || text.byte(vstart) == 9 || text.byte(vstart) == 10 || text.byte(vstart) == 13) { vstart += 1 }
+                if vstart < n {
+                    let vend = vstart
+                    if text.byte(vstart) == 34 {
+                        vend = vstart + 1
+                        while vend < n {
+                            if text.byte(vend) == 92 && vend + 1 < n { vend += 2; continue }
+                            if text.byte(vend) == 34 { vend += 1; break }
+                            vend += 1
+                        }
+                    } else if text.byte(vstart) != 123 && text.byte(vstart) != 91 {
+                        while vend < n && text.byte(vend) != 44 && text.byte(vend) != 125 && text.byte(vend) != 93 && text.byte(vend) != 10 {
+                            vend += 1
+                        }
+                    }
+                    let val_v: view str = text[vstart..vend]
+                    let val = val_v.to_owned()
+                    if text.byte(vstart) == 123 || text.byte(vstart) == 91 {
+                        // A list or table under a secret name counts as soon as it holds anything.
+                        let w = vstart + 1
+                        while w < n && (is_blank(text.byte(w)) || text.byte(w) == 10) { w += 1 }
+                        val = if w < n && (text.byte(w) == 125 || text.byte(w) == 93) { "" } else { "filled" }
+                    }
+                    if is_secret_key_name(key) && !is_empty_setting_value(val) {
+                        let tag = "key '$key'"
+                        if !reasons.contains(tag) { reasons.push(tag) }
+                    }
+                }
+            }
+            i = j + 1
+        }
+    } else {
+        for r in toml_secret_keys(text) { reasons.push(r.clone()) }
+    }
+    reasons
+}
+
+/// A folder in a private home: `rel` under `home`.
+struct Place { home: str, rel: str }
+
+/// Recursively copies a directory into the private home, following links ONLY when their target stays inside
+/// `tree_root`. Every file is looked into first. What is skipped is recorded in `left_out`, never silent.
+fn copy_safe_dir(src: str, to: Place, tree_root: str, depth: u64, mut left_out: Vec<str>) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    if depth > 12 {
+        left_out.push("$src (folder nested too deeply)")
+        return 0
+    }
+    if !make_private_dir(to.home, to.rel) {
+        left_out.push("$src (could not create the folder; is there a link in the private home?)")
+        return 0
+    }
+    let entries = (try std.sys.Fs.list(src)).ok() ?? []
+    let copied: u64 = 0
+    for e in entries {
+        let sp = "$src/${e.name}"
+        if is_secret_filename(e.name) {
+            left_out.push("$sp (login or secret file name)")
+            continue
+        }
+        let from = sp.clone()
+        let .Some(s) = (try std.sys.Fs.stat(sp)).ok() else {
+            left_out.push("$sp (unreadable)")
+            continue
+        }
+        let kind = s.kind
+        if kind == .Symlink {
+            let .Some(resolved) = (try std.sys.Fs.resolve(sp)).ok() else {
+                left_out.push("$sp (broken link)")
+                continue
+            }
+            if !is_same_or_inside(resolved, tree_root) {
+                left_out.push("$sp -> $resolved (link points outside copied folder)")
+                continue
+            }
+            if is_secret_filename(path_basename(resolved)) {
+                left_out.push("$sp -> $resolved (login or secret file name)")
+                continue
+            }
+            let .Some(ts) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))).ok() else {
+                left_out.push("$sp -> $resolved (unreadable target)")
+                continue
+            }
+            kind = ts.kind
+            from = resolved
+        }
+        if kind == .Dir {
+            copied += copy_safe_dir(from, Place { home: to.home.clone(), rel: "${to.rel}/${e.name}" }, tree_root, depth + 1, mut left_out)
+        } else if kind == .File {
+            let why = copy_checked(from, to.home, "${to.rel}/${e.name}")
+            if why.is_empty() { copied += 1 } else { left_out.push("$sp ($why)") }
+        }
+    }
+    copied
+}
+
+struct CopyItem {
+    label: str,
+    src: str,
+    tree_root: str,
+    dst: str,
+    is_dir: bool,
+}
+
+/// Inspects an offered file or dir (following symlinks!) and formats its display label showing where
+/// a link leads, if any.
+fn resolve_offered_item(path: str, display: str, want_dir: bool) -> Option<(str, str, str)> needs { std.sys.Fs } {
+    let lst = (try std.sys.Fs.stat(path)).ok()
+    let .Some(ls) = lst else { return .None }
+    let resolved = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    let fst = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))).ok()
+    let .Some(fs) = fst else { return .None }
+    if want_dir && fs.kind != .Dir { return .None }
+    if !want_dir && fs.kind != .File { return .None }
+    let label = if ls.kind == .Symlink || resolved != path { "$display -> $resolved" } else { display.clone() }
+    .Some((label, resolved.clone(), resolved))
+}
+
+/// Candidate runnable tool folders to offer sharing read-only (never whole ~/.cargo, ~/.bun, ~/.local/share/mise,
+/// or ~/.local/bin). Returns `(safe_to_offer, left_out_with_reasons)`.
+pub fn find_tool_folders(real_home: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let cands: Vec<str> = [
+        "$real_home/.cargo/bin",
+        "$real_home/.rustup",
+        "$real_home/.bun/bin",
+        "$real_home/.local/share/mise/shims",
+        "$real_home/.local/share/mise/installs",
+        "$real_home/.nvm/versions",
+        "$real_home/.blood/bin",
+    ]
+    let found: Vec<str> = []
+    let skipped: Vec<str> = []
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$real_home/.cargo/credentials.toml"))).is_ok()
+        || (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$real_home/.cargo/credentials"))).is_ok() {
+        skipped.push("~/.cargo (holds cargo credentials; only ~/.cargo/bin is considered)")
+    }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$real_home/.local/bin"))).is_ok() {
+        skipped.push("~/.local/bin (mostly links to paths outside the box and can hold firewall links; the agent's own program is already shared read-only)")
+    }
+    for c in cands {
+        if is_wrap_dir(c) || is_omarchy_dispatcher_dir(c) { continue }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(c))).ok() is .Some(st) {
+            if st.kind == .Dir {
+                if find_secret_in_dir(c, 0) is .Some(bad) {
+                    skipped.push("$c (contains login/secret file '$bad')")
+                } else {
+                    found.push(c.clone())
+                }
+            }
+        }
+    }
+    (found, skipped)
+}
+
+/// The folder a saved conversation was started in: the first record that says so at its top level (Claude) or in
+/// its payload (Codex). A "cwd" inside what was said or run does not count.
+pub fn session_cwd(head: str) -> Option<str> {
+    for line in head.lines() {
+        if !line.contains("\"cwd\"") { continue }
+        let raw = std.bytes.of_str(line)
+        let v = try { std.json.decode_value_bytes(raw.view_of(), 64)? } catch { std.json.Bad { .. } => continue }
+        if (v.get("cwd") ?? std.json.Value.Null).as_str() is .Some(c) { return .Some(c.clone()) }
+        let p = v.get("payload") ?? std.json.Value.Null
+        if (p.get("cwd") ?? std.json.Value.Null).as_str() is .Some(c) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+pub const SESSION_HEAD: u64 = 4194304
+
+fn read_head(path: str) -> str needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while out.len() < SESSION_HEAD {
+        let n = try { std.sys.Fs.read_at(fd, out.len(), 262144, mut out)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn collect_jsonl_files(dir: str, rel_prefix: str, depth: u64, mut out: Vec<(str, str, u64)>) needs { std.sys.Fs } {
+    if depth > 6 { return }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        let p = "$dir/${e.name}"
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+        if (try std.sys.Fs.stat(p)).ok() is .Some(st) {
+            if st.kind == .Dir {
+                collect_jsonl_files(p, rel, depth + 1, mut out)
+            } else if st.kind == .File && e.name.ends_with(".jsonl") {
+                out.push((p, rel, st.len))
+            }
+        }
+    }
+}
+
+/// Old conversations, picked by the folder each one says it was started in, never by its file or folder name:
+/// Claude's folder names cannot tell `my-app` from `my/app`.
+fn offer_old_conversations(app: str, real_home: str, priv_home: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let shown = if app == "claude" { "Claude" } else if app == "codex" { "Codex" } else { return }
+    let base = if app == "claude" { ".claude/projects" } else { ".codex/sessions" }
+    let approved: Vec<str> = []
+    for it in load_projects() { if it.app == app && !approved.contains(it.path) { approved.push(it.path.clone()) } }
+    let all: Vec<(str, str, u64)> = []
+    let root = "$real_home/$base"
+    if app == "codex" { collect_jsonl_files(root, "", 0, mut all) }
+    else {
+        for e in (try std.sys.Fs.list(root)).ok() ?? [] {
+            for f in (try std.sys.Fs.list("$root/${e.name}")).ok() ?? [] {
+                if !f.name.ends_with(".jsonl") { continue }
+                let p = "$root/${e.name}/${f.name}"
+                if (try std.sys.Fs.stat(p)).ok() is .Some(st) { if st.kind == .File { all.push((p, "${e.name}/${f.name}", st.len)) } }
+            }
+        }
+    }
+    if all.len() == 0 { return }
+    let matched: Vec<(str, str)> = []
+    let others: u64 = 0
+    let unknown: u64 = 0
+    let bytes: u64 = 0
+    for (full, rel, size) in all {
+        let ok = approved.len() == 0
+        if !ok {
+            match session_cwd(read_head(full)) {
+                .Some(cwd) => { ok = (for a in approved { if is_same_or_inside(cwd, a) { break true } } else { false }); if !ok { others += 1 } }
+                .None => { unknown += 1 }
+            }
+        }
+        if ok { matched.push((full.clone(), rel.clone())); bytes += size }
+    }
+    let rest = "$others from other projects left out${if unknown > 0 { ", $unknown that do not say which project left out" } else { "" }}"
+    let note = "Note: if you try to continue an earlier conversation (for example in T3 Code) that was not copied, $shown starts fresh or says the session was not found."
+    say("")
+    if matched.len() == 0 {
+        say("Old conversations in ~/$base/: 0 match approved projects ($rest).")
+        say(note)
+        return
+    }
+    say("Warning: old conversations can contain private things from any project.")
+    let kb = (bytes + 1023) / 1024
+    if approved.len() > 0 { say("Found ${matched.len()} old conversation(s) started in approved projects (~$kb KB; $rest).") }
+    else { say("Found ${matched.len()} old conversation(s) from ALL projects (~$kb KB). Approve projects first with 'bloodfw allow-project $app FOLDER' if you want only those copied.") }
+    say(note)
+    std.sys.Stdio.write_out(std.bytes.of_str("Copy these old conversations into $app's private home? [y/N]: ").view_of()) ?? ()
+    let ans = ascii_lower(read_prompt_line())
+    if ans != "y" && ans != "yes" { say("Skipped old conversations."); return }
+    let copied: u64 = 0
+    let left_out: Vec<str> = []
+    for (full, rel) in matched {
+        let why = copy_checked(full, priv_home, "$base/$rel")
+        if !why.is_empty() { left_out.push("$full ($why)"); continue }
+        copied += 1
+        // Claude keeps a conversation's helpers and long results in a folder of the same name.
+        let stem_v: view str = full[0..full.len() - 6]
+        let stem = stem_v.to_owned()
+        let rel_v: view str = rel[0..rel.len() - 6]
+        if (try std.sys.Fs.stat(stem)).ok() is .Some(st) {
+            if st.kind == .Dir { let _ = copy_safe_dir(stem, Place { home: priv_home.clone(), rel: "$base/${rel_v.to_owned()}" }, stem, 0, mut left_out) }
+        }
+    }
+    say("  copied $copied conversation(s)")
+    for lo in left_out { say("  left out: $lo") }
+}
+
+pub fn box_setup_cmd(app: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if in_box() {
+        say("bloodfw: refused: 'bloodfw box-setup' cannot run inside the Blood Firewall box")
+        return 1
+    }
+    if !fw.is_known_app(app) {
+        say("bloodfw: unknown app '$app' (known apps: claude, codex, gemini, cursor-agent, grok)")
+        return 2
+    }
+    let raw_home = home()
+    let real_home = (try std.sys.Fs.resolve(raw_home)).ok() ?? raw_home
+    let priv_home = "$real_home/.local/share/bloodfw/homes/$app"
+    if !ensure_private_home_0700(priv_home) {
+        say("bloodfw: cannot create or secure private home at $priv_home (mode 0700)")
+        return 1
+    }
+    if !refresh_device_keys(app) { say("bloodfw: cannot prepare SSH host keys for $app"); return 1 }
+    say("Private home ready for $app: $priv_home (mode 0700)")
+    say("Nothing in your real home ($real_home) will be changed.")
+
+    // Collect safe files to offer copying and skipped sensitive files to report.
+    let plan: Vec<CopyItem> = []
+    let skipped: Vec<str> = []
+
+    if app == "claude" {
+        if std.sys.Fs.exists("$real_home/.claude/.credentials.json") ?? false {
+            skipped.push("~/.claude/.credentials.json (login credentials; log in once inside the box)")
+        }
+        if std.sys.Fs.exists("$real_home/.claude.json") ?? false {
+            skipped.push("~/.claude.json (can hold account/OAuth tokens; log in once inside the box)")
+        }
+        if std.sys.Fs.exists("$real_home/.claude/settings.local.json") ?? false {
+            skipped.push("~/.claude/settings.local.json (local overrides can hold secrets)")
+        }
+        if std.sys.Fs.exists("$real_home/.claude/mcp-needs-auth-cache.json") ?? false {
+            skipped.push("~/.claude/mcp-needs-auth-cache.json (MCP auth state)")
+        }
+        if resolve_offered_item("$real_home/.claude/settings.json", "~/.claude/settings.json", false) is .Some((label, src, root)) {
+            let stxt = std.sys.Fs.read_text(src) ?? ""
+            let reasons = find_secret_reasons(stxt, true)
+            if reasons.len() > 0 {
+                skipped.push("$label (left out — secret-looking settings: ${std.text.join(reasons, ", ")})")
+            } else {
+                plan.push(CopyItem { label, src, tree_root: root, dst: ".claude/settings.json", is_dir: false })
+            }
+        }
+        if resolve_offered_item("$real_home/.claude/CLAUDE.md", "~/.claude/CLAUDE.md", false) is .Some((label, src, root)) {
+            plan.push(CopyItem { label, src, tree_root: root, dst: ".claude/CLAUDE.md", is_dir: false })
+        }
+        if resolve_offered_item("$real_home/.claude/skills", "~/.claude/skills/", true) is .Some((label, src, root)) {
+            plan.push(CopyItem { label, src, tree_root: root, dst: ".claude/skills", is_dir: true })
+        }
+    } else if app == "codex" {
+        if std.sys.Fs.exists("$real_home/.codex/auth.json") ?? false {
+            skipped.push("~/.codex/auth.json (login credentials; log in once inside the box)")
+        }
+        skipped.push("~/.codex/config.toml (left out for privacy. Set preferences inside the box.)")
+        if resolve_offered_item("$real_home/.codex/AGENTS.md", "~/.codex/AGENTS.md", false) is .Some((label, src, root)) {
+            plan.push(CopyItem { label, src, tree_root: root, dst: ".codex/AGENTS.md", is_dir: false })
+        }
+        if resolve_offered_item("$real_home/.codex/skills", "~/.codex/skills/", true) is .Some((label, src, root)) {
+            plan.push(CopyItem { label, src, tree_root: root, dst: ".codex/skills", is_dir: true })
+        }
+    }
+
+    // Git name and email only.
+    let git_text = ""
+    let git_src = "$real_home/.gitconfig"
+    if (try std.sys.Fs.read_text(git_src)).ok() is .Some(gc) {
+        let (gn, ge) = extract_git_identity(gc)
+        git_text = format_minimal_gitconfig(gn, ge)
+    }
+
+    if skipped.len() > 0 {
+        say("")
+        say("Left out (never copied into the box):")
+        for s in skipped { say("  - $s") }
+    }
+
+    if plan.len() > 0 || !git_text.is_empty() {
+        say("")
+        say("Can copy into $priv_home:")
+        for item in plan { say("  - ${item.label}") }
+        if !git_text.is_empty() { say("  - Git user.name and user.email (from ~/.gitconfig, without credentials)") }
+        std.sys.Stdio.write_out(std.bytes.of_str("Copy these into $app's private home? [y/N]: ").view_of()) ?? ()
+        let ans = ascii_lower(read_prompt_line())
+        if ans == "y" || ans == "yes" {
+            for item in plan {
+                if item.is_dir {
+                    let left_out: Vec<str> = []
+                    let n = copy_safe_dir(item.src, Place { home: priv_home.clone(), rel: item.dst.clone() }, item.tree_root, 0, mut left_out)
+                    say("  copied ${item.label} ($n files)")
+                    for lo in left_out { say("  left out: $lo") }
+                } else {
+                    let why = copy_checked(item.src, priv_home, item.dst)
+                    if why.is_empty() { say("  copied ${item.label}") } else { say("  left out: ${item.label} ($why)") }
+                }
+            }
+            if !git_text.is_empty() {
+                if put_private(priv_home, ".gitconfig", std.bytes.of_str(git_text).view_of(), false) {
+                    say("  wrote $priv_home/.gitconfig (name and email only)")
+                }
+            }
+        } else {
+            say("Skipped copying files.")
+        }
+    }
+
+    let mcp_bin = "${std.path.parent(std.sys.Process.self_path() ?? "") ?? "."}/bloodfw-mcp"
+    if std.sys.Fs.exists(mcp_bin) ?? false { add_firewall_tools(app, priv_home, std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp") }
+
+    // Separate default-No prompt for old conversations.
+    offer_old_conversations(app, real_home, priv_home)
+
+    // Tool folders to share read-only.
+    let (tools, skipped_tools) = find_tool_folders(real_home)
+    if skipped_tools.len() > 0 {
+        say("")
+        say("Tool folders left out:")
+        for st in skipped_tools { say("  - $st") }
+    }
+    if tools.len() > 0 {
+        say("")
+        say("Found runnable tool folders that can be shared read-only inside boxes:")
+        for t in tools { say("  - $t") }
+        std.sys.Stdio.write_out(std.bytes.of_str("Share these tool folders read-only? [y/N]: ").view_of()) ?? ()
+        let ans = ascii_lower(read_prompt_line())
+        if ans == "y" || ans == "yes" {
+            let rc = save_tools_file(tools)
+            if rc != 0 { return rc }
+            say("Saved read-only tool folders to ${tools_path()}.")
+        } else {
+            say("Skipped tool folders.")
+        }
+    }
+
+    say("")
+    say("Next steps:")
+    say("  1. Approve a project folder: bloodfw allow-project $app /path/to/project")
+    say("  2. Start $app and log in once inside the box.")
+    0
+}
+
+test "extract_git_identity takes only user name and email" {
+    let gc = """
+[credential]
+    helper = store
+    token = secret-should-not-copy
+[user]
+    name = Demo User
+    email = demo@example.invalid
+    signingkey = SECRETKEY
+[url "https://token@example.invalid/"]
+    insteadOf = https://example.invalid/
+"""
+    let (n, e) = extract_git_identity(gc)
+    assert n == .Some("Demo User")
+    assert e == .Some("demo@example.invalid")
+    let out = format_minimal_gitconfig(n, e)
+    assert out.contains("Demo User")
+    assert out.contains("demo@example.invalid")
+    assert !out.contains("secret") && !out.contains("SECRETKEY") && !out.contains("credential")
+}
+
+test "secret key names, env blocks, and URLs with logins are caught without leaking values" {
+    let js = "{\"theme\":\"dark\",\"env\":{\"CUSTOM_API_KEY\":\"val123\",\"EMPTY_TOKEN\":\"\"},\"proxy\":\"https://user:pass@proxy.example.invalid/\"}"
+    let r = find_secret_reasons(js, true)
+    assert r.contains("key 'CUSTOM_API_KEY'")
+    assert !r.contains("key 'EMPTY_TOKEN'")
+    assert r.contains("URL with embedded login")
+    for s in r { assert !s.contains("val123") && !s.contains("pass") }
+    let toml = "model = \"o3\"\nmy_auth_token = \"xyz\"\nempty_secret = \"\"\n"
+    let rt = find_secret_reasons(toml, false)
+    assert rt.contains("key 'my_auth_token'")
+    assert !rt.contains("key 'empty_secret'")
+    assert find_secret_reasons("{\"theme\":\"dark\"}", true).len() == 0
+}
+
+test "claude project slug and codex jsonl cwd extraction" {
+    assert session_cwd("{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/srv/work/demo\"}}") == .Some("/srv/work/demo")
+    assert session_cwd("{\"type\":\"other\"}").is_none()
+    assert session_cwd("{\"message\":{\"input\":{\"cwd\":\"/else\"}},\"cwd\":\"/srv/app\"}") == .Some("/srv/app")
+}

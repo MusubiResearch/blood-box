@@ -1,0 +1,44 @@
+namespace fw
+
+test "a state is read back as written, whatever the strings hold" {
+    let s = State {
+        time: 100, gate: "0.8.0", rules_ok: false, error: "a \"quoted\" \\ line\n",
+        listeners: [Listening { app: "claude", at: "unix:/x y" }],
+        apps: [AppState { app: "claude", mode: .Strict, open: 1, allowed: 2, blocked: 3 }],
+        rules_lines: ["mode * strict"], recent: [Seen { host: "a\"b", port: 443, verdict: "deny", reason: "no-sni", ts: 99 }],
+    }
+    let .Some(back) = parse_state(encode_state(s, true)) else { assert false; return }
+    assert back.error == "a \"quoted\" \\ line\n" && !back.rules_ok && back.apps[0].mode == .Strict && back.apps[0].blocked == 3
+    assert back.rules_lines[0] == "mode * strict" && back.recent[0].host == "a\"b" && back.listeners[0].at == "unix:/x y"
+    let full = encode_state(back, false)
+    assert !full.contains("rules_lines") && !full.contains("recent")
+}
+test "other versions and half files are not a state" {
+    assert parse_state("{\"v\":2,\"time\":1}") is .None
+    assert parse_state("{\"v\":1,\"tim") is .None
+    assert parse_state("") is .None
+}
+test "a state is stale after five seconds" {
+    let .Some(s) = parse_state("{\"v\":1,\"time\":100}") else { assert false; return }
+    assert gate_running(.Some(s), 105)
+    let .Some(t) = parse_state("{\"v\":1,\"time\":100}") else { assert false; return }
+    assert !gate_running(.Some(t), 106)
+    assert !gate_running(.None, 106)
+}
+test "a view's rules leave other apps out and can still be asked" {
+    let text = "# note about codex\nmode * shield\nmode codex strict\nallow claude a.com\ndeny codex b.com\nssh codex 10.0.0.1\n"
+    let lines = app_lines(text, "claude")
+    assert lines.len() == 2 && lines[0] == "mode * shield" && lines[1] == "allow claude a.com"
+    assert rules_error(view_rules(lines)) == ""
+}
+test "every reader gets the same rows and the same words for trouble" {
+    let p = fw.parse_rules("no-blocklist\nmode codex offline\nmode hermes strict\n")?
+    let published: Vec<AppState> = [AppState { app: "codex", mode: .Strict, open: 2, allowed: 5, blocked: 1 }]
+    let live = status_rows(published.view_of(), Seeing { running: true, file_ok: true }, p)
+    assert live.len() == 6 && live[1].mode == .Strict && live[1].allowed == 5 && live[1].open == 2 && live[5].app == "hermes"
+    let down = status_rows(published.view_of(), Seeing { running: false, file_ok: true }, p)
+    assert down[1].mode == .Offline && down[1].open == 0 && down[1].allowed == 5
+    assert status_rows(published.view_of(), Seeing { running: false, file_ok: false }, p)[1].mode == .Strict
+    assert rules_problem("", true, "") == "" && rules_problem("rules file is missing", true, "").contains("older rules")
+    assert rules_problem("", true, "bad rules file, line 2").contains("line 2") && rules_problem("", false, "x") == ""
+}

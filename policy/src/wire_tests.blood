@@ -1,0 +1,191 @@
+namespace fw
+
+fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn push16(mut v: Vec<u8>, x: u64) { v.push((x / 256).to_u8()); v.push((x % 256).to_u8()) }
+
+/// A minimal but well-formed ClientHello carrying `name` (empty name: no SNI extension).
+fn hello(name: str, pad: u64) -> Vec<u8> {
+    let ext: Vec<u8> = []
+    if !name.is_empty() {
+        let nl = name.len()
+        push16(mut ext, 0)
+        push16(mut ext, nl + 5)
+        push16(mut ext, nl + 3)
+        ext.push(0)
+        push16(mut ext, nl)
+        for i in 0..nl { ext.push(name.byte(i)) }
+    }
+    // a padding extension (type 21) to move SNI around
+    push16(mut ext, 21)
+    push16(mut ext, pad)
+    for _ in 0..pad { ext.push(0) }
+    let body: Vec<u8> = []
+    body.push(3); body.push(3)
+    for _ in 0..32 { body.push(7) }
+    body.push(0)                  // session id
+    push16(mut body, 2); body.push(19); body.push(1)   // one cipher suite
+    body.push(1); body.push(0)    // compression
+    push16(mut body, ext.len())
+    for x in ext { body.push(x) }
+    let hs: Vec<u8> = []
+    hs.push(1)
+    hs.push(0); push16(mut hs, body.len())
+    for x in body { hs.push(x) }
+    let rec: Vec<u8> = []
+    rec.push(22); rec.push(3); rec.push(1)
+    push16(mut rec, hs.len())
+    for x in hs { rec.push(x) }
+    rec
+}
+
+fn sni_of(h: Hello) -> str { match h { .Sni { name } => name.clone(), .NoSni => "<nosni>", .NotTls => "<nottls>", .Bad => "<bad>", .TooLarge => "<large>", .Need => "<need>" } }
+
+test "connect line parses" {
+    match parse_connect(bytes_of("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\nrest")) {
+        .Ok { req, len } => { assert req.host == "api.anthropic.com"; assert req.port == 443; assert len == 67 }
+        _ => assert false
+    }
+}
+test "connect: partial waits, junk refused" {
+    assert match parse_connect(bytes_of("CONNECT a.com:443 HTTP/1.1\r\n")) { .Need => true, _ => false }
+    assert match parse_connect(bytes_of("GET / HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT a.com:99999 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT a.com HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT :443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT ::1:443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT []:443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT [not-ip]:443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT [127.0.0.1]:443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT [::1]443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+    assert match parse_connect(bytes_of("CONNECT [::1:443 HTTP/1.1\r\n\r\n")) { .Bad => true, _ => false }
+}
+test "connect: bracketed IPv6 parses" {
+    match parse_connect(bytes_of("CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n")) {
+        .Ok { req, .. } => { assert req.host == "::1"; assert req.port == 443 }
+        _ => assert false
+    }
+    match parse_connect(bytes_of("CONNECT [2606:4700::1]:4443 HTTP/1.0\r\n\r\n")) {
+        .Ok { req, .. } => { assert req.host == "2606:4700::1"; assert req.port == 4443 }
+        _ => assert false
+    }
+    match parse_connect(bytes_of("CONNECT [::ffff:127.0.0.1]:443 HTTP/1.0\r\n\r\n")) {
+        .Ok { req, .. } => { assert req.host == "::ffff:127.0.0.1"; assert req.port == 443 }
+        _ => assert false
+    }
+}
+test "client hello: finds the name" {
+    let h = hello("api.anthropic.com", 10)
+    assert sni_of(parse_client_hello(h.view_of())) == "api.anthropic.com"
+    assert sni_of(parse_client_hello(hello("", 4).view_of())) == "<nosni>"
+    assert sni_of(parse_client_hello(bytes_of("SSH-2.0-x").view_of())) == "<nottls>"
+}
+test "client hello: cut short waits for more" {
+    let h = hello("api.anthropic.com", 10)
+    let part: Vec<u8> = []
+    for i in 0..20 { part.push(h[i]) }
+    assert sni_of(parse_client_hello(part.view_of())) == "<need>"
+}
+test "a lying app is caught: TLS name differs from CONNECT host" {
+    let h = parse_client_hello(hello("http-intake.logs.us5.datadoghq.com", 0).view_of())
+    assert hello_refusal("api.anthropic.com", h) is .Some(_)
+    let ok = parse_client_hello(hello("API.anthropic.com", 0).view_of())
+    assert hello_refusal("api.anthropic.com", ok) is .None
+}
+test "no name never reaches the internet; a private address keeps the old rule" {
+    assert hello_refusal("a.com", Hello.NotTls) is .Some(_)
+    assert hello_refusal("a.com", Hello.NoSni) is .Some(_)
+    assert hello_refusal("a.com", Hello.Bad) is .Some(_)
+    assert private_hello_refusal(Mode.Shield, "10.0.0.1", Hello.NotTls) is .None
+    assert private_hello_refusal(Mode.Strict, "10.0.0.1", Hello.NoSni) is .Some(_)
+}
+
+test "connect headers are strict, and Host names the target" {
+    for good in ["CONNECT a.com:443 HTTP/1.0\r\n\r\n", "CONNECT a.com:443 HTTP/1.1\r\nhOsT:  A.COM.:443 \r\nX-Y: z\r\n\r\n", "CONNECT a.com:443 HTTP/1.1\r\nHost: a.com\r\n\r\n"] {
+        assert match parse_connect(bytes_of(good)) { .Ok { .. } => true, _ => false }
+    }
+    for bad in ["CONNECT a.com:443 HTTP/1.1\r\n\r\n", "CONNECT a.com:443 HTTP/1.1\r\nHost: b.com:443\r\n\r\n", "CONNECT a.com:4443 HTTP/1.1\r\nHost: a.com\r\n\r\n",
+        "CONNECT a.com:443 HTTP/1.1\r\nHost: a.com\r\nHost: a.com\r\n\r\n", "CONNECT a.com:443 HTTP/1.1\r\nHost : a.com\r\n\r\n",
+        "CONNECT a.com:443 HTTP/2.0\r\nHost: a.com\r\n\r\n", "CONNECT a.com:443 HTTP/1.1\nHost: a.com\n\n", "CONNECT a.com:443  HTTP/1.0\r\n\r\n", "GET "] {
+        assert match parse_connect(bytes_of(bad)) { .Bad => true, _ => false }
+    }
+}
+
+test "a ClientHello split over records is joined, and every length is checked" {
+    let whole = hello("a.com", 40)
+    let split: Vec<u8> = []
+    for i in 5..whole.len() {
+        split.push(22); split.push(3); split.push(1); split.push(0); split.push(1); split.push(whole[i])
+    }
+    assert sni_of(parse_client_hello(split.view_of())) == "a.com"
+    let s = HelloScan.new()
+    let part: Vec<u8> = []
+    for i in 0..split.len() - 1 { part.push(split[i]); assert sni_of(scan_hello(mut s, part.view_of())) == "<need>" }
+    // A record that ends the message early, and one with bytes left over.
+    let short = hello("a.com", 4)
+    short[8] = short[8] - 1
+    assert sni_of(parse_client_hello(short.view_of())) == "<bad>"
+}
+
+test "any ClientHello we build round-trips its name" {
+    verify.property(.{ seed: 5, trials: 1000, name: "hello-roundtrip" }) { mut t =>
+        let name = pick_host(mut t)
+        let pad = t.pick(300)
+        sni_of(parse_client_hello(hello(name, pad).view_of())) == name
+    }
+}
+test "random and damaged bytes never crash the parsers" {
+    verify.property(.{ seed: 9, trials: 3000, name: "wire-fuzz" }) { mut t =>
+        let base = hello(pick_host(mut t), t.pick(40))
+        let n = base.len()
+        let cut = t.pick(n + 1)
+        let v: Vec<u8> = []
+        for i in 0..cut { v.push(base[i]) }
+        let flips = t.pick(6)
+        for _ in 0..flips { if v.len() > 0 { let at = t.pick(v.len()); v[at] = t.pick(256).to_u8() } }
+        let _ = parse_client_hello(v.view_of())
+        let _ = parse_connect(v.view_of())
+        let _ = parse_ssh_banner(v.view_of(), false)
+        let _ = parse_ssh_banner(v.view_of(), true)
+        true
+    }
+}
+
+test "ssh banner: valid 2.0 and 1.99 banners, split banners, extra bytes" {
+    assert parse_ssh_banner(bytes_of("SSH-2.0-OpenSSH_9.9\r\n").view_of(), false) == .Ok { len: 21 }
+    assert parse_ssh_banner(bytes_of("SSH-2.0-Tailscale\r\nextra").view_of(), false) == .Ok { len: 19 }
+    assert parse_ssh_banner(bytes_of("SSH-1.99-OldServer comment here\r\n").view_of(), false) == .Ok { len: 33 }
+    assert parse_ssh_banner(bytes_of("SSH-2.0-OpenSSH_9.9\n").view_of(), false) == .Ok { len: 20 }
+    assert parse_ssh_banner(bytes_of("SSH-2.").view_of(), false) == .Need
+    assert parse_ssh_banner(bytes_of("SSH-1.9").view_of(), false) == .Need
+    assert parse_ssh_banner(bytes_of("SSH-2.0-OpenSSH").view_of(), false) == .Need
+}
+
+test "ssh banner: rejects non-ssh, bad versions, oversized lines, and client pre-lines" {
+    assert parse_ssh_banner(bytes_of("GET / HTTP/1.1\r\n\r\n").view_of(), false) == .Bad
+    assert parse_ssh_banner(bytes_of("SSH-1.5-Old\r\n").view_of(), false) == .Bad
+    assert parse_ssh_banner(bytes_of("SSH-2.0-\r\n").view_of(), false) == .Bad
+    assert parse_ssh_banner(bytes_of("SSH-2.0- bad\r\n").view_of(), false) == .Bad
+    assert parse_ssh_banner(bytes_of("hello\r\nSSH-2.0-Client\r\n").view_of(), false) == .Bad
+    // 255 bytes exact is ok; 256 bytes is rejected.
+    let ok255 = "SSH-2.0-"
+    for _ in 0..245 { ok255.push("a") }
+    ok255.push("\r\n")
+    assert ok255.len() == 255
+    assert parse_ssh_banner(bytes_of(ok255).view_of(), false) == .Ok { len: 255 }
+    let bad256 = "SSH-2.0-"
+    for _ in 0..246 { bad256.push("a") }
+    bad256.push("\r\n")
+    assert bad256.len() == 256
+    assert parse_ssh_banner(bytes_of(bad256).view_of(), false) == .Bad
+}
+
+test "ssh banner: server allows bounded pre-banner lines and rejects excess or bad version" {
+    assert parse_ssh_banner(bytes_of("Welcome\r\nNotice\r\nSSH-2.0-OpenSSH_9.9\r\nrest").view_of(), true) == .Ok { len: 38 }
+    assert parse_ssh_banner(bytes_of("Welcome\r\n").view_of(), true) == .Need
+    assert parse_ssh_banner(bytes_of("Welcome\r\nSSH-1.5-Old\r\n").view_of(), true) == .Bad
+    let too_many = ""
+    for _ in 0..9 { too_many.push("line\r\n") }
+    too_many.push("SSH-2.0-OpenSSH_9.9\r\n")
+    assert parse_ssh_banner(bytes_of(too_many).view_of(), true) == .Bad
+}

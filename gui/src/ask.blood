@@ -1,0 +1,97 @@
+/// Asks Tailscale for the device list without ever making the window wait: the program is started, then
+/// looked at a few times a second until it answers or its time is up.
+namespace fwgui
+
+/// Where the question stands. Everything after `Ready` is a reason there is no list.
+@derive(Copy, Eq) pub enum Ask { Idle, Asking, Ready, NotInstalled, NotRunning, TooSlow, BadOutput }
+
+pub struct Answer { pub ask: Ask, pub devices: Vec<fw.Device> }
+
+pub const ASK_NS: u64 = 5000000000
+const ANSWER_MAX: u64 = 8388608
+
+pub linear struct Probe { child: std.sys.IoChild, buf: std.bytes.Bytes, eof: bool, until: u64 }
+
+fn no_list(ask: Ask) -> Answer { Answer { ask, devices: [] } }
+
+/// The command the command line also runs: `tailscale status --json`.
+pub fn ask_command(bin: str) -> std.sys.Command {
+    let cmd = std.sys.command(bin)
+    cmd.args = ["status", "--json"]
+    cmd
+}
+
+pub fn read_answer(text: str) -> Answer {
+    let raw = std.bytes.of_str(text)
+    let state = try { (std.json.decode_value_bytes(raw.view_of(), 32)?.get("BackendState") ?? std.json.Value.Null).as_str() ?? "" } catch { std.json.Bad { .. } => return no_list(.BadOutput) }
+    if !state.is_empty() && state != "Running" { return no_list(.NotRunning) }
+    try { Answer { ask: .Ready, devices: fw.parse_tailscale_devices(text)? } } catch { std.json.Bad { .. } => no_list(.BadOutput) }
+}
+
+/// Start the question, or say at once why it cannot be asked.
+pub fn start_ask(cmd: std.sys.Command, budget_ns: u64) -> Result<Probe, Ask> needs { std.sys.Process, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        .Ok(Probe { child: move child, buf: std.bytes.Bytes.new(), eof: false, until: std.sys.Clock.now() + budget_ns })
+    } catch { std.sys.IoError { kind, .. } => .Err(if kind == .NotFound { .NotInstalled } else { .NotRunning }) }
+}
+
+/// One quick look: takes what is there and returns at once. None while there is no answer yet.
+pub fn look(mut p: Probe) -> Option<Answer> needs { std.sys.Clock } {
+    let bad = false
+    while !p.eof && !bad {
+        let more = try {
+            if p.child.read_stdout_within(mut p.buf, 0)? == 0 { p.eof = true }
+            true
+        } catch { std.sys.IoError { kind, .. } => { if kind != .TimedOut { bad = true }; false } }
+        if p.buf.len() > ANSWER_MAX { return .Some(no_list(.BadOutput)) }
+        if !more { break }
+    }
+    if bad { return .Some(no_list(.NotRunning)) }
+    if p.eof {
+        let ended: Option<std.sys.Exit> = try { p.child.try_wait()? } catch { std.sys.IoError { .. } => return .Some(no_list(.NotRunning)) }
+        if ended is .Some(exit) {
+            if exit != (.Code { code: 0 }) { return .Some(no_list(.NotRunning)) }
+            return .Some(match (try p.buf.to_str()).ok() { .Some(text) => read_answer(text), .None => no_list(.BadOutput) })
+        }
+    }
+    if std.sys.Clock.now() >= p.until { .Some(no_list(.TooSlow)) } else { .None }
+}
+
+/// Stops the program if it is still running, and cleans up after it.
+pub fn end_ask(move p: Probe) needs { std.sys.Process } {
+    let Probe { child, .. } = move p
+    child.abort()
+}
+
+fn keep(mut probe: Option<Probe>, move p: Probe) needs { std.sys.Process } {
+    match std.mem.replace(mut probe, .Some(move p)) { .Some(old) => end_ask(move old), .None => {} }
+}
+
+/// Keep the question going: start it when the window wants an answer, look at it, and hand the answer over.
+pub fn serve_ask(mut g: Gui, mut probe: Option<Probe>, bin: str) needs { std.sys.Process, std.sys.Clock } {
+    match std.mem.replace(mut probe, .None) {
+        .None => {
+            if !(g.ask is .Asking) { return }
+            match start_ask(ask_command(bin), ASK_NS) {
+                .Ok(p) => keep(mut probe, move p)
+                .Err(why) => answered(mut g, no_list(why))
+            }
+        }
+        .Some(p) => {
+            let got = look(mut p)
+            match move got {
+                .None => keep(mut probe, move p)
+                .Some(a) => { end_ask(move p); answered(mut g, move a) }
+            }
+        }
+    }
+}
+
+/// True inside the Blood Firewall box. The same four signs `bloodfw` looks for.
+pub fn in_box() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Env.var("BLOODFW_APP") ?? "").is_empty() { return true }
+    for k in ["HTTPS_PROXY", "ALL_PROXY"] { if (std.sys.Env.var(k) ?? "") == "http://127.0.0.1:18080" { return true } }
+    (read_text("/run/systemd/resolve/.bloodfw-box") ?? "").contains("# bloodfw-box") || (read_text("/etc/ssh/ssh_config") ?? "").contains("# bloodfw-box-ssh")
+}

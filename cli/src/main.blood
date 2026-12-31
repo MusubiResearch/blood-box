@@ -1,0 +1,778 @@
+/// bloodfw: the Blood Firewall command line (Blood Security Box, tool 1).
+///   bloodfw status                         modes per app, and allowed/blocked counts from the gate log
+///   bloodfw mode APP MODE                  set APP to shield | strict | offline | off (gate picks it up within 1 s)
+///   bloodfw run APP [CMD ARGS...]          start CMD (default APP) in a private box with no network except the gate
+///   bloodfw box-setup APP                  create APP's private home and optionally copy safe settings and tools
+///   bloodfw allow-project APP FOLDER       allow APP to access a project folder inside its box
+///   bloodfw remove-project APP FOLDER      remove APP's access to a project folder
+///   bloodfw projects                       list approved project folders
+///   bloodfw devices                        list Tailscale devices and which agents may SSH to them
+///   bloodfw allow-device APP DEVICE        allow APP to SSH to a Tailscale device (pinned to its address)
+///   bloodfw remove-device APP DEVICE       remove APP's SSH access to a Tailscale device
+namespace bloodfw
+
+pub const SSH_WARNING: str = "Warning: this lets the agent run commands on that device with your login, and Blood Firewall cannot see inside SSH."
+pub const BOX_SSH_MARKER: str = "# bloodfw-box-ssh"
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/tmp" }
+pub fn rules_path() -> str needs { std.sys.Env } { std.sys.Env.var("BLOODFW_RULES") ?? "${home()}/.config/bloodfw/rules" }
+pub fn log_path() -> str needs { std.sys.Env } { std.sys.Env.var("BLOODFW_LOG") ?? "${home()}/.local/state/bloodfw/gate.jsonl" }
+pub fn sock_dir() -> str needs { std.sys.Env } {
+    let r = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    "$r/bloodfw"
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of()) ?? () }
+
+pub fn mode_word(m: fw.Mode) -> str { match m { .Shield => "shield", .Strict => "strict", .Offline => "offline", .Off => "off" } }
+
+/// The state at `path`, when there is a whole one.
+fn read_state(path: str) -> Option<fw.State> needs { std.sys.Fs } {
+    try { fw.parse_state(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// The rules file as `status` sees it: its text, and why it cannot be used (or "").
+fn rules_now(path: str) -> (str, str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return ("", fw.RULES_MISSING) }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let error = fw.rules_error(text)
+        (text, error)
+    } catch {
+        std.sys.IoError { .. } => ("", fw.RULES_UNREADABLE)
+        std.Malformed { .. } => ("", fw.RULES_UNREADABLE)
+    }
+}
+
+/// `view`: only one app's view was read. `alive`: a gate runs, whether or not it says what it does.
+@derive(Copy) pub struct Asked { pub view: bool, pub alive: bool }
+
+/// What `status` says. Pure. `view` is the state of one app's box, which is all a boxed app may read; there
+/// the rules file is not looked at. The exit status is 1 when the gate is stopped or the rules cannot be used.
+pub fn status_text(state: Option<fw.State>, now: u64, rules: str, file_error: str, asked: Asked) -> (str, u8) {
+    let view = asked.view
+    let alive = asked.alive
+    let published: Vec<fw.AppState> = []
+    let gate_error = ""
+    let view_lines: Vec<str> = []
+    let time: u64 = 0
+    let enforced = ""
+    if state is .Some(s) {
+        enforced = s.default_mode.clone()
+        time = s.time
+        gate_error = s.error.clone()
+        for a in s.apps { published.push(fw.AppState { app: a.app.clone(), mode: a.mode, open: a.open, allowed: a.allowed, blocked: a.blocked }) }
+        for l in s.rules_lines { view_lines.push(l.clone()) }
+    }
+    let running = time > 0 && now <= time + fw.STATE_STALE
+    let text = if view { fw.view_rules(view_lines) } else { rules.clone() }
+    let p = fw.parse_rules(text) ?? fw.Policy.empty()
+    let problem = fw.rules_problem(file_error, running || alive, gate_error)
+    let out = "Blood Firewall\n"
+    out.push(if running { "  gate: running\n" } else if alive { "  gate: ${fw.GATE_SILENT}\n" } else { "  gate: NOT running (stopped); boxed apps cannot reach the internet\n" })
+    out.push(if problem.is_empty() { "  rules: OK\n" } else { "  rules: $problem\n" })
+    let seen = fw.Seeing { running, file_ok: file_error.is_empty() }
+    if !view { out.push("  default mode: ${fw.default_word(enforced, seen, p)}\n") }
+    let rows = fw.status_rows(published.view_of(), seen, p)
+    for r in rows {
+        if view && !(for a in published { if a.app == r.app { break true } } else { false }) { continue }
+        out.push("  ${r.app}: ${fw.row_word(r, published.view_of(), seen)}   allowed ${r.allowed}   blocked ${r.blocked}   open ${r.open}\n")
+    }
+    for r in fw.broad_private_allows(p) {
+        let canon = fw.canonical_ip_str(r.host)
+        out.push("warning: 'allow ${r.app} ${r.host}' opens every port on a private address; add a port like: allow ${r.app} $canon 443\n")
+    }
+    for line in fw.portless_public_allows(p) {
+        out.push("warning: '$line' opens nothing: a bare public address needs a port, like: $line 443\n")
+    }
+    for line in fw.local_ssh_rules(p) {
+        out.push("warning: '$line' lets an agent SSH into this computer and get a shell outside the box; delete that line unless you mean it\n")
+    }
+    let code: u8 = if running && problem.is_empty() { 0 } else { 1 }
+    (out, code)
+}
+
+pub fn status() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let state = read_state("${sock_dir()}/state.json")
+    // Inside a box only the app's own view is there to read.
+    let app = std.sys.Env.var("BLOODFW_APP") ?? ""
+    let view = false
+    if state.is_none() && fw.is_app_name(app) {
+        let own = read_state("${sock_dir()}/view/$app/state.json")
+        if own.is_some() { state = own; view = true }
+    }
+    let (text, error) = if view { ("", "") } else { rules_now(rules_path()) }
+    let now = (std.time.wall_ns() / 1000000000).to_u64()
+    let alive = fw.alive_now(std.sys.Fs.read_text("${sock_dir()}/gate.alive") ?? "", now)
+    let (out, code) = status_text(state, now, text, error, Asked { view, alive })
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) ?? ()
+    code
+}
+
+pub fn set(app: str, word: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let .Some(m) = fw.parse_mode(word) else { say("bloodfw: mode must be shield, strict, offline or off"); return 2 }
+    change_rule(app, m, .None)
+}
+
+fn change_rule(app: str, m: fw.Mode, login: Option<(str, bool)>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if in_box() {
+        say(if login.is_none() { "bloodfw: refused: 'bloodfw mode' cannot run inside the Blood Firewall box" } else { "bloodfw: choose logins outside the box" })
+        return 1
+    }
+    if !fw.is_known_app(app) {
+        say("bloodfw: unknown app '$app' (known apps: claude, codex, gemini, cursor-agent, grok)")
+        return 2
+    }
+    let path = rules_path()
+    let there = std.sys.Fs.exists(path) ?? true
+    if !there { say("bloodfw: rules file is missing ($path); nothing changed"); return 1 }
+    for _ in 0..8 {
+        let lfd = try { std.sys.Fs.open(path, .Read)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound { say("bloodfw: rules file is missing ($path); nothing changed") }
+                else { say("bloodfw: cannot read rules file ($path); nothing changed") }
+                return 1
+            }
+        }
+        defer std.sys.Fs.close_quiet(move lfd)
+        let locked: Option<std.sys.IoKind> = try { std.sys.Fs.lock(lfd, .Exclusive)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        if locked is .Some(kind) {
+            if kind == .WouldBlock { say("bloodfw: conflict: another program is changing the rules file ($path); nothing changed") }
+            else { say("bloodfw: cannot lock rules file ($path); nothing changed") }
+            return 1
+        }
+        defer { let _ = try std.sys.Fs.lock(lfd, .Unlock) }
+        let fd_ino: Option<u64> = try { .Some(std.sys.Fs.stat_fd(lfd)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let path_ino: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fi) = fd_ino else { say("bloodfw: cannot stat rules file ($path); nothing changed"); return 1 }
+        let .Some(pi) = path_ino else { say("bloodfw: rules file is missing ($path); nothing changed"); return 1 }
+        if fi != pi { continue }
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => { say("bloodfw: cannot read rules file ($path); nothing changed"); return 1 }
+            std.Malformed { .. } => { say("bloodfw: rules file is unreadable ($path); nothing changed"); return 1 }
+        }
+        let before = try { fw.parse_rules(text)? } catch { e => { say("bloodfw: ${fw.bad_rule_message(e)}; nothing changed"); return 1 } }
+        let next = match login { .Some((scope, allow)) => fw.edit_login(text, app, scope, allow), .None => fw.set_mode(text, app, m) }
+        let after = try { fw.parse_rules(next)? } catch { e => { say("bloodfw: ${fw.bad_rule_message(e)}; nothing changed"); return 1 } }
+        if after.rules.len() != before.rules.len() || (login.is_none() && fw.mode_for(after, app) != m) {
+            say("bloodfw: rules file check failed; nothing changed")
+            return 1
+        }
+        let wrote = (try std.sys.Fs.write_atomic(path, std.bytes.of_str(next).view_of())).is_ok()
+        if !wrote { say("bloodfw: cannot write $path"); return 1 }
+        if login is .Some((scope, allow)) {
+            if !allow && fw.login_remains(after, app, scope) {
+                say("bloodfw: another GitHub grant still covers some or all of $scope. To revoke all grants, run bloodfw remove-login $app github.com")
+                return 1
+            }
+            say(if allow { "GitHub login approved for $app. This includes pushes. Restart the app to load the Git settings." } else { "GitHub login rules updated for $app. New requests use the current rules." })
+            return 0
+        }
+        say("$app is now ${mode_word(m)}")
+        for r in fw.broad_private_allows(after) {
+            let canon = fw.canonical_ip_str(r.host)
+            say("warning: 'allow ${r.app} ${r.host}' opens every port on a private address; add a port like: allow ${r.app} $canon 443")
+        }
+        return 0
+    }
+    say("bloodfw: conflict: rules file kept changing ($path); nothing changed")
+    1
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn split_ssh_kv(line: str) -> (str, str) {
+    let t = line.trim()
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && t.byte(i) != 32 && t.byte(i) != 9 && t.byte(i) != 61 { i += 1 }
+    let k: view str = t[0..i]
+    let j = i
+    while j < n && (t.byte(j) == 32 || t.byte(j) == 9 || t.byte(j) == 61) { j += 1 }
+    let v: view str = t[j..n]
+    (ascii_lower(k.to_owned().replace("\"", "")), v.to_owned().trim())
+}
+
+pub const SSH_CONFIG_MAX: u64 = 1048576
+
+/// A system SSH setting that cannot be carried into the box.
+pub struct SshRefused { pub why: str }
+
+/// The words of an `Include` line: double quotes group, a `#` word starts a comment.
+fn include_words(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quoted = false
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == 34 { quoted = !quoted }
+        else if !quoted && (b == 32 || b == 9) {
+            if word.len() > 0 { out.push(word.to_str() ?? ""); word.clear() }
+        } else if !quoted && b == 35 && word.len() == 0 { break }
+        else { word.push_byte(b) }
+    }
+    if word.len() > 0 { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// `*` and `?` as in glob(7); a leading dot only matches a pattern that starts with one.
+pub fn glob_match(pattern: str, name: str) -> bool {
+    if name.starts_with(".") && !pattern.starts_with(".") { return false }
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: u64 = 0
+    let mark: u64 = 0
+    let have_star = false
+    while n < name.len() {
+        if p < pattern.len() && pattern.byte(p) == 42 { have_star = true; star = p; mark = n; p += 1 }
+        else if p < pattern.len() && (pattern.byte(p) == 63 || pattern.byte(p) == name.byte(n)) { p += 1; n += 1 }
+        else if have_star { p = star + 1; mark += 1; n = mark }
+        else { return false }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42 { p += 1 }
+    p == pattern.len()
+}
+
+fn has_wildcard(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") }
+
+/// The files one `Include` argument names, in OpenSSH's order.
+fn include_files(arg: str) -> Vec<str> needs { std.sys.Fs } fails { SshRefused } {
+    if arg.contains("%") || arg.contains("\x24{") || arg.starts_with("~") || arg.contains("[") || arg.contains("\\") {
+        fail SshRefused { why: "cannot follow 'Include $arg'" }
+    }
+    let full = if arg.starts_with("/") { arg.clone() } else { "/etc/ssh/$arg" }
+    if !has_wildcard(full) { return [full] }
+    let dir = std.path.parent(full) ?? "/"
+    if has_wildcard(dir) { fail SshRefused { why: "cannot follow 'Include $arg'" } }
+    let from = if dir == "/" { 1 } else { dir.len() + 1 }
+    let pattern: view str = full[from..full.len()]
+    let pat = pattern.to_owned()
+    let entries: Vec<std.sys.DirEntry> = []
+    let problem = ""
+    try { entries = std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => { if kind != .NotFound { problem = "cannot list $dir" } }
+    }
+    if !problem.is_empty() { fail SshRefused { why: problem } }
+    let names: Vec<str> = []
+    for e in entries { if glob_match(pat, e.name) { names.push(e.name.clone()) } }
+    names.sort()
+    let out: Vec<str> = []
+    for name in names { out.push("$dir/$name") }
+    out
+}
+
+/// An included file's text, None when it is not there (OpenSSH skips it too).
+fn read_ssh_include(path: str) -> Option<str> needs { std.sys.Fs } fails { SshRefused } {
+    let text = ""
+    let missing = false
+    let problem = ""
+    try {
+        // Opening follows links, as OpenSSH does, so the permissions checked are the file's own.
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let mode = std.sys.Fs.stat_fd(fd)?.mode.to_u64()
+        if (mode / 2) % 2 == 1 || (mode / 16) % 2 == 1 { problem = "$path can be written by others" }
+        else { text = std.sys.Fs.read_regular_bounded_fd(fd, SSH_CONFIG_MAX)?.to_str()? }
+    } catch {
+        std.sys.IoError { kind, .. } => { if kind == .NotFound { missing = true } else { problem = "cannot read $path" } }
+        std.Malformed { .. } => { problem = "$path is not valid UTF-8" }
+    }
+    if !problem.is_empty() { fail SshRefused { why: problem } }
+    if missing { return .None }
+    .Some(text)
+}
+
+/// Copies one config's lines to `out` in order, with every `Include` replaced by its files' lines, and
+/// without the proxy settings, which would skip the firewall's door. `block` is the Host or Match line in
+/// force; `locked` means it is a condition. Returns whether any Host or Match line was written.
+pub fn inline_ssh_config(text: str, block: str, locked: bool, depth: u64, mut out: str) -> bool needs { std.sys.Fs } fails { SshRefused } {
+    if depth > 16 { fail SshRefused { why: "Include goes too deep" } }
+    let current = block.clone()
+    let conditional = locked
+    let wrote_block = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let (k, v) = split_ssh_kv(line)
+        if k == "proxycommand" || k == "proxyjump" || k == "proxyusefdpass" { continue }
+        if k == "include" {
+            for arg in include_words(v) {
+                for file in include_files(arg)? {
+                    let .Some(body) = read_ssh_include(file)? else { continue }
+                    if inline_ssh_config(body, current, conditional, depth + 1, mut out)? {
+                        wrote_block = true
+                        out.push(if current.is_empty() { "Match all" } else { current.clone() })
+                        out.push("\n")
+                    }
+                }
+            }
+            continue
+        }
+        if k == "host" || k == "match" {
+            if locked { fail SshRefused { why: "a Host or Match line inside a conditional Include cannot be copied" } }
+            current = line.clone()
+            conditional = !((k == "host" && v == "*") || (k == "match" && ascii_lower(v) == "all"))
+            wrote_block = true
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    wrote_block
+}
+
+fn shell_single_quote(s: str) -> str {
+    let out = "'"
+    for i in 0..s.len() {
+        if s.byte(i) == 39 { out.push("'\\''") }
+        else { let ch: view str = s[i..i + 1]; out.push(ch.to_owned()) }
+    }
+    out.push("'")
+    out
+}
+
+/// The read-only /etc/ssh/ssh_config bound into the box: the system's settings in their order, then
+/// the firewall's ProxyCommand. Pure.
+pub fn build_box_ssh_config(gate_bin: str, system_lines: str) -> str {
+    let out = "$BOX_SSH_MARKER: generated for the Blood Firewall box\n"
+    out.push(system_lines)
+    out.push("Host *\n  ProxyCommand ${shell_single_quote(gate_bin)} --connect %h %p\n")
+    out
+}
+
+/// Used when a system setting cannot be copied: `ssh` then stops instead of running with less protection.
+pub fn refused_box_ssh_config() -> str {
+    "$BOX_SSH_MARKER: the system SSH settings could not be copied; see the message from 'bloodfw run'\nBloodfwCouldNotCopySystemSshSettings yes\n"
+}
+
+pub fn read_optional_regular(path: str, nofollow: bool, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = if nofollow { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } else { std.sys.Fs.read_regular_bounded(path, max_bytes)? }
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+fn read_system_ssh_config() -> str needs { std.sys.Fs } fails { SshRefused } {
+    let .Some(main_text) = read_ssh_include("/etc/ssh/ssh_config")? else { return "" }
+    let out = ""
+    let _ = inline_ssh_config(main_text, "", false, 0, mut out)?
+    out
+}
+
+// ---------- Tailscale devices & box detection ----------
+
+/// True when running inside the Blood Firewall box.
+/// Decides ONLY by the read-only box marker that only the launcher can place (and the read-only
+/// box SSH config when present). Never trusts BLOODFW_APP or any other environment variable.
+pub fn in_box() -> bool needs { std.sys.Fs } {
+    if read_optional_regular(BOX_MARKER_PATH, false, 1024) is .Some(mk) {
+        if mk.contains(BOX_MARKER) { return true }
+    }
+    if read_optional_regular("/etc/ssh/ssh_config", false, 4 * SSH_CONFIG_MAX) is .Some(cfg) {
+        return cfg.contains(BOX_SSH_MARKER)
+    }
+    false
+}
+
+fn load_tailscale_devices() -> Option<Vec<fw.Device>> needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let bin = std.sys.Env.var("BLOODFW_TAILSCALE_BIN") ?? "tailscale"
+    let cmd = std.sys.command(bin)
+    cmd.args = ["status", "--json"]
+    cmd.timeout_ns = 5000000000
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { say("bloodfw: Tailscale is not installed or not in PATH ($bin)") }
+            else if kind == .TimedOut { say("bloodfw: timed out waiting for Tailscale status") }
+            else { say("bloodfw: could not run Tailscale ($bin)") }
+            return .None
+        }
+    }
+    if out.timed_out {
+        say("bloodfw: timed out waiting for Tailscale status")
+        return .None
+    }
+    match out.status {
+        .Code { code } if code == 0 => {}
+        _ => {
+            say("bloodfw: Tailscale is not running or returned an error")
+            return .None
+        }
+    }
+    let devs = try { fw.parse_tailscale_devices(out.stdout)? } catch {
+        std.json.Bad { .. } => {
+            say("bloodfw: could not read Tailscale device list")
+            return .None
+        }
+    }
+    .Some(devs)
+}
+
+pub fn read_rules_checked(rpath: str) -> (Option<fw.Policy>, Option<str>) needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(rpath) ?? true
+    if !there { return (.None, .Some("rules file is missing ($rpath)")) }
+    let text = try { std.sys.Fs.read_text(rpath)? } catch {
+        std.sys.IoError { .. } => return (.None, .Some("cannot read rules file ($rpath)"))
+        std.Malformed { .. } => return (.None, .Some("rules file is not valid UTF-8 ($rpath)"))
+    }
+    try { (.Some(fw.parse_rules(text)?), .None) } catch {
+        e => (.None, .Some("${fw.bad_rule_message(e)} ($rpath)"))
+    }
+}
+
+pub fn devices() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if in_box() {
+        say("bloodfw: refused: 'bloodfw devices' cannot run inside the Blood Firewall box")
+        return 1
+    }
+    let .Some(devs) = load_tailscale_devices() else { return 1 }
+    let (pol_opt, rules_err) = read_rules_checked(rules_path())
+    if devs.len() == 0 {
+        say("No Tailscale devices found.")
+        if rules_err is .Some(msg) {
+            say("bloodfw: warning: $msg; allowed agents are unknown (the running gate keeps its last good rules)")
+            return 1
+        }
+        return 0
+    }
+    say("Tailscale devices")
+    for d in devs {
+        let state = if d.online { "online" } else { "offline" }
+        if d.is_self { state.push("   this computer") }
+        let ip = fw.ip_text(fw.primary_ip(d))
+        let who = match pol_opt {
+            .Some(p) => {
+                let access = fw.device_access(p, d)
+                let line = if access.approved.len() == 0 { "none" } else { std.text.join(access.approved, ", ") }
+                if access.others.len() > 0 { line.push("; also open to ${std.text.join(access.others, ", ")}") }
+                line
+            }
+            .None => "unknown"
+        }
+        if !d.dns_name.is_empty() && d.dns_name != d.display_name {
+            say("  ${d.display_name} (${d.dns_name})   $ip   $state   agents: $who")
+        } else {
+            say("  ${d.display_name}   $ip   $state   agents: $who")
+        }
+        if d.is_self && pol_opt is .Some(p) {
+            for app in fw.known_apps() {
+                let old = false
+                for r in p.devices { if r.app == app && (d.ips.contains(r.ip) || (!r.name.is_empty() && r.name == d.dns_name)) { old = true } }
+                if old { say("    an old rule for $app is refused by the firewall; remove it with: bloodfw remove-device $app ${d.display_name}") }
+            }
+        }
+    }
+    if rules_err is .Some(msg) {
+        say("bloodfw: warning: $msg; allowed agents are unknown (the running gate keeps its last good rules)")
+        return 1
+    }
+    0
+}
+
+pub fn edit_device_rule(app: str, query: str, allow: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if in_box() {
+        let verb = if allow { "allow-device" } else { "remove-device" }
+        say("bloodfw: refused: 'bloodfw $verb' cannot run inside the Blood Firewall box")
+        return 1
+    }
+    if !fw.is_known_app(app) {
+        say("bloodfw: unknown app '$app' (known apps: claude, codex, gemini, cursor-agent, grok)")
+        return 2
+    }
+    let .Some(devs) = load_tailscale_devices() else { return 1 }
+    let hits = fw.match_devices(devs.view_of(), query)
+    if hits.len() > 1 {
+        say("bloodfw: '$query' matches more than one device; use the full name or IP; nothing changed")
+        return 1
+    }
+    let listed = hits.len() == 1
+    if !listed && allow {
+        say("bloodfw: unknown device '$query'; nothing changed")
+        return 1
+    }
+    // What the command is about. A device Tailscale no longer lists can still be removed by its saved name or address.
+    let name = ""
+    let ips: Vec<std.sys.IpAddr> = []
+    let label = query.trim()
+    let own = listed && devs[hits[0]].is_self
+    if own && allow {
+        say("bloodfw: '$label' is this computer. SSH from an agent into the computer it runs on gives it a shell outside the box, so it is never allowed; nothing changed")
+        return 1
+    }
+    if listed {
+        let dev = devs[hits[0]]
+        if !dev.dns_name.is_empty() && fw.parse_ip(dev.dns_name).is_none() { name = dev.dns_name.clone() }
+        ips.push(fw.primary_ip(dev))
+        for i in dev.ips { if !ips.contains(i) { ips.push(i) } }
+        label = dev.display_name.clone()
+    } else if fw.parse_ip_strict(label) is .Some(qip) {
+        ips.push(qip)
+    } else {
+        name = fw.normalize_host(label) ?? ""
+    }
+    let names: Vec<str> = []
+    if !name.is_empty() { names.push(name.clone()) }
+    let path = rules_path()
+    let there = std.sys.Fs.exists(path) ?? true
+    if !there { say("bloodfw: rules file is missing ($path); nothing changed"); return 1 }
+    for _ in 0..8 {
+        let lfd = try { std.sys.Fs.open(path, .Read)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound { say("bloodfw: rules file is missing ($path); nothing changed") }
+                else { say("bloodfw: cannot read rules file ($path); nothing changed") }
+                return 1
+            }
+        }
+        defer std.sys.Fs.close_quiet(move lfd)
+        let locked: Option<std.sys.IoKind> = try { std.sys.Fs.lock(lfd, .Exclusive)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        if locked is .Some(kind) {
+            if kind == .WouldBlock { say("bloodfw: conflict: another program is changing the rules file ($path); nothing changed") }
+            else { say("bloodfw: cannot lock rules file ($path); nothing changed") }
+            return 1
+        }
+        defer { let _ = try std.sys.Fs.lock(lfd, .Unlock) }
+        let fd_ino: Option<u64> = try { .Some(std.sys.Fs.stat_fd(lfd)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let path_ino: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fi) = fd_ino else { say("bloodfw: cannot stat rules file ($path); nothing changed"); return 1 }
+        let .Some(pi) = path_ino else { say("bloodfw: rules file is missing ($path); nothing changed"); return 1 }
+        if fi != pi { continue }
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => { say("bloodfw: cannot read rules file ($path); nothing changed"); return 1 }
+            std.Malformed { .. } => { say("bloodfw: rules file is unreadable ($path); nothing changed"); return 1 }
+        }
+        let _ = try { fw.parse_rules(text)? } catch { e => { say("bloodfw: ${fw.bad_rule_message(e)}; nothing changed"); return 1 } }
+        let upd = if allow { fw.add_device_rule(text, app, name, ips[0]) } else { fw.remove_device_rules(text, app, names, ips) }
+        if !upd.changed && !listed {
+            say("bloodfw: unknown device '$query'; nothing changed")
+            return 1
+        }
+        if upd.changed {
+            let _ = try { fw.parse_rules(upd.text)? } catch { e => { say("bloodfw: ${fw.bad_rule_message(e)}; nothing changed"); return 1 } }
+            let wrote = (try std.sys.Fs.write_atomic(path, std.bytes.of_str(upd.text).view_of())).is_ok()
+            if !wrote { say("bloodfw: cannot write $path"); return 1 }
+        }
+        if allow {
+            let at = fw.ip_text(ips[0])
+            if !upd.changed {
+                say(SSH_WARNING)
+                say("$app can already reach $label ($at); nothing changed")
+                return 0
+            }
+            if upd.replaced_ips.len() > 0 {
+                let old_strs: Vec<str> = []
+                for oip in upd.replaced_ips { old_strs.push(fw.ip_text(oip)) }
+                let olds = std.text.join(old_strs, ", ")
+                say("Note: $label address changed from $olds to $at; replaced the old device line for $app.")
+            }
+            say(SSH_WARNING)
+            say("Allowed $app to SSH to $label ($at). New connections follow within about a second.")
+            return 0
+        }
+        // Never call it closed while another rule still lets the app in.
+        let reach_names = names.clone()
+        if !name.is_empty() && fw.short_device_name(name) is .Some(short) { reach_names.push(short) }
+        let reach_ips = if listed { ips.clone() } else { upd.replaced_ips.clone() }
+        let after = fw.parse_rules(upd.text) ?? fw.Policy.empty()
+        // This computer's own addresses are refused whatever the rules say, so only Off or `local APP 22` is left.
+        if own {
+            reach_names = []
+            reach_ips = [std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)]
+        }
+        if (if own { fw.self_opened(after, app) } else { fw.can_reach_any(after, app, reach_names, reach_ips) }) {
+            if upd.changed { say("Took out the device line for $app.") }
+            let lines = fw.lines_opening(upd.text, app, reach_names, reach_ips)
+            let rule = if lines.len() == 0 { "another rule in $path" } else { "'${std.text.join(lines, "' and '")}'" }
+            say("bloodfw: $app can STILL SSH to $label because of $rule. Delete that from the rules file to close it.")
+            return 1
+        }
+        if upd.changed { say("Removed SSH access for $app to $label. New connections follow within about a second.") }
+        else { say("$app had no SSH access to $label; nothing changed") }
+        return 0
+    }
+    say("bloodfw: conflict: rules file kept changing ($path); nothing changed")
+    1
+}
+
+/// Hosts the backstop must never block, even if a tracker shares their address (shared CDNs).
+pub fn keep_hosts() -> Vec<str> { ["api.anthropic.com", "claude.ai", "chatgpt.com", "api.openai.com", "auth.openai.com", "github.com", "generativelanguage.googleapis.com", "api2.cursor.sh"] }
+
+/// Exact (non-wildcard) hosts from deny rules. Pure.
+pub fn deny_hosts(p: fw.Policy) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.rules { if !r.allow && !r.host.starts_with("*.") && !out.contains(r.host) { out.push(r.host.clone()) } }
+    out
+}
+
+/// The nftables script: its own `inet bloodfw` table, replaced as a whole. Pure.
+pub fn nft_script(v4: Vec<str>, v6: Vec<str>) -> str {
+    let out = "table inet bloodfw {}\ndelete table inet bloodfw\ntable inet bloodfw {\n"
+    out.push("  set tele4 { type ipv4_addr; flags interval;")
+    if v4.len() > 0 { out.push(" elements = { "); for i in 0..v4.len() { if i > 0 { out.push(", ") }; out.push(v4[i]) }; out.push(" };") }
+    out.push(" }\n  set tele6 { type ipv6_addr; flags interval;")
+    if v6.len() > 0 { out.push(" elements = { "); for i in 0..v6.len() { if i > 0 { out.push(", ") }; out.push(v6[i]) }; out.push(" };") }
+    out.push(" }\n  chain out {\n    type filter hook output priority filter; policy accept;\n")
+    out.push("    ip daddr @tele4 counter reject\n    ip6 daddr @tele6 counter reject\n  }\n}\n")
+    out
+}
+
+/// Print the backstop for the current rules: tracker addresses minus any address a keep-host also uses.
+pub fn backstop() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Dns } {
+    let text = std.sys.Fs.read_text(rules_path()) ?? ""
+    let p = fw.parse_rules(text) ?? fw.Policy.empty()
+    let keep: Vec<str> = []
+    for h in keep_hosts() { for ip in (std.sys.Dns.resolve(h) ?? []) { keep.push(ip.clone()) } }
+    for r in p.rules { if r.allow && !r.host.starts_with("*.") { for ip in (std.sys.Dns.resolve(r.host) ?? []) { keep.push(ip.clone()) } } }
+    let v4: Vec<str> = []
+    let v6: Vec<str> = []
+    let skipped: u64 = 0
+    for h in deny_hosts(p) {
+        for ip in (std.sys.Dns.resolve(h) ?? []) {
+            if keep.contains(ip) { skipped += 1; continue }
+            if ip.contains(":") { if !v6.contains(ip) { v6.push(ip.clone()) } } else { if !v4.contains(ip) { v4.push(ip.clone()) } }
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("# bloodfw backstop: ${v4.len()} IPv4, ${v6.len()} IPv6 tracker addresses, $skipped skipped (shared with needed hosts)\n").view_of()) ?? ()
+    std.sys.Stdio.write_out(std.bytes.of_str(nft_script(v4, v6)).view_of()) ?? ()
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Dns, std.sys.Clock, std.os.Libc } {
+    let a = std.os.args()
+    if a.len() == 0 || a[0] == "status" { return status() }
+    if a[0] == "--login-check" && a.len() == 3 {
+        let (p, _) = read_rules_checked(rules_path())
+        if p is .Some(policy) && fw.login_ok(policy, a[1], a[2]) { return 0 }
+        return 1
+    }
+    if (a[0] == "allow-login" || a[0] == "remove-login") && (a.len() == 3 || a.len() == 4) {
+        let scope = if a.len() == 4 { fw.login_lower(a[3]) } else { "" }
+        if a[2] != "github.com" || !fw.valid_scope(scope) || (a.len() == 4 && scope.is_empty()) {
+            say("bloodfw: expected github.com and optional repo:OWNER/REPO or repo:OWNER/*"); return 2
+        }
+        return change_rule(a[1], .Shield, .Some((scope, a[0] == "allow-login")))
+    }
+    if a[0] == "mode" && a.len() == 3 { return set(a[1], a[2]) }
+    if a[0] == "box-setup" && a.len() == 2 { return box_setup_cmd(a[1]) }
+    if a[0] == "projects" && a.len() == 1 { return projects_cmd() }
+    if a[0] == "allow-project" && a.len() == 3 { return allow_project_cmd(a[1], a[2]) }
+    if a[0] == "remove-project" && a.len() == 3 { return remove_project_cmd(a[1], a[2]) }
+    if a[0] == "devices" && a.len() == 1 { return devices() }
+    if (a[0] == "allow-device" || a[0] == "remove-device") && a.len() == 3 {
+        let rc = edit_device_rule(a[1], a[2], a[0] == "allow-device")
+        if rc == 0 && !refresh_device_keys(a[1]) {
+            say("bloodfw: rule saved but SSH host keys could not be refreshed. Retry box-setup.")
+            return 1
+        }
+        return rc
+    }
+    if a[0] == "backstop" { return backstop() }
+    if a[0] == "run" && a.len() >= 2 {
+        let cmd: Vec<str> = []
+        if a.len() == 2 { cmd.push(a[1].clone()) } else { for i in 2..a.len() { cmd.push(a[i].clone()) } }
+        return run(a[1], cmd)
+    }
+    say("usage: bloodfw status | bloodfw mode APP shield|strict|offline|off | bloodfw box-setup APP | bloodfw projects | bloodfw allow-project APP FOLDER | bloodfw remove-project APP FOLDER | bloodfw devices | bloodfw allow-device APP DEVICE | bloodfw remove-device APP DEVICE | bloodfw run APP [CMD ARGS...] | bloodfw allow-login APP github.com [SCOPE] | bloodfw remove-login APP github.com [SCOPE] | bloodfw backstop")
+    2
+}
+
+test "status never calls a gate it cannot read stopped, and never makes up a mode" {
+    let (silent, code) = status_text(.None, 101, "no-blocklist\n", "", Asked { view: false, alive: true })
+    assert code == 1 && silent.contains("does not say what it does") && !silent.contains("NOT running") && !silent.contains("cannot reach the internet")
+    let (none, _) = status_text(.None, 101, "", fw.RULES_MISSING, Asked { view: false, alive: false })
+    assert none.contains("default mode: unknown") && none.contains("claude: unknown") && !none.contains("shield")
+    let up = fw.State { time: 100, gate: "0.8.0", rules_ok: false, error: "bad", listeners: [], apps: [fw.AppState { app: "claude", mode: .Off, open: 0, allowed: 0, blocked: 0 }], rules_lines: [], recent: [], default_mode: "off" }
+    let (broken, _) = status_text(.Some(move up), 101, "", "bad rules file, line 1", Asked { view: false, alive: false })
+    assert broken.contains("default mode: off") && !broken.contains("shield")
+}
+
+test "status says stopped and older rules, and exits with an error" {
+    let up = fw.State { time: 100, gate: "0.8.0", rules_ok: true, error: "", listeners: [], apps: [fw.AppState { app: "claude", mode: .Strict, open: 1, allowed: 2, blocked: 3 }], rules_lines: [], recent: [] }
+    let (text, code) = status_text(.Some(move up), 101, "no-blocklist\nmode claude strict\n", "", Asked { view: false, alive: false })
+    assert code == 0 && text.contains("gate: running") && text.contains("claude: strict   allowed 2   blocked 3   open 1") && text.contains("grok: shield")
+    let (down, bad) = status_text(.None, 101, "", fw.RULES_MISSING, Asked { view: false, alive: false })
+    assert bad == 1 && down.contains("NOT running") && down.contains("rules file is missing") && !down.contains("older rules")
+}
+
+test "box ssh config keeps every system setting in order and drops only what would skip the door" {
+    provide { std.sys.MemFs } {
+        let sys = "ServerAliveInterval 15\nStrictHostKeyChecking yes\nUserKnownHostsFile /x/known\nRevokedHostKeys /x/revoked\nProxyCommand /usr/lib/systemd/systemd-ssh-proxy %h %p\nProxyJump=jump\n\"ProxyUseFdpass\" yes\nHost .host\n  ServerAliveCountMax 99\nMatch user demo\n  KnownHostsCommand /x/cmd\n"
+        let kept = ""
+        let had = inline_ssh_config(sys, "", false, 0, mut kept)?
+        assert had
+        assert kept == "ServerAliveInterval 15\nStrictHostKeyChecking yes\nUserKnownHostsFile /x/known\nRevokedHostKeys /x/revoked\nHost .host\nServerAliveCountMax 99\nMatch user demo\nKnownHostsCommand /x/cmd\n"
+        let cfg = build_box_ssh_config("/opt/bin/bloodfw-gate", kept)
+        assert cfg.starts_with(BOX_SSH_MARKER)
+        assert cfg.ends_with("Host *\n  ProxyCommand '/opt/bin/bloodfw-gate' --connect %h %p\n")
+        // A Host line under a conditional Include cannot be expressed, so it is refused.
+        let out = ""
+        let refused = (try inline_ssh_config("Host x\n", "Host outer", true, 1, mut out)).is_err()
+        assert refused
+        assert refused_box_ssh_config().contains("BloodfwCouldNotCopySystemSshSettings")
+    }
+}
+
+test "include patterns match the way OpenSSH's do" {
+    assert glob_match("*.conf", "20-a.conf")
+    assert !glob_match("*.conf", "a.conf.bak")
+    assert !glob_match("*.conf", ".hidden.conf")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "ac")
+}
+
+test "tailscale json parser keeps only safe fields and matches by short name, dns name or ip" {
+    let j = """
+{
+  "Self": {
+    "HostName": "desk",
+    "DNSName": "desk.tail-test.ts.net.",
+    "TailscaleIPs": ["100.64.0.1"],
+    "Online": true,
+    "PublicKey": "nodekey:SECRET1",
+    "UserID": 99999
+  },
+  "Peer": {
+    "nodekey:SECRET2": {
+      "HostName": "buildbox",
+      "DNSName": "buildbox.tail-test.ts.net.",
+      "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"],
+      "Online": true,
+      "PublicKey": "nodekey:SECRET2"
+    },
+    "nodekey:SECRET3": {
+      "HostName": "nas",
+      "DNSName": "nas.tail-test.ts.net.",
+      "TailscaleIPs": ["100.64.0.10"],
+      "Online": false
+    }
+  },
+  "User": { "99999": { "LoginName": "secret@example.com" } }
+}
+"""
+    let devs = fw.parse_tailscale_devices(j)?
+    assert devs.len() == 3
+    assert fw.match_devices(devs.view_of(), "BUILDBOX").len() == 1
+    assert fw.match_devices(devs.view_of(), "buildbox.tail-test.ts.net.").len() == 1
+    assert fw.match_devices(devs.view_of(), "100.64.0.9").len() == 1
+    assert fw.match_devices(devs.view_of(), "fd7a:115c:a1e0::9").len() == 1
+    assert fw.match_devices(devs.view_of(), "missing").len() == 0
+}
+
+test "backstop takes exact deny hosts only and writes its own table" {
+    let p = fw.parse_rules("deny * a.example.com\ndeny * *.wild.com\nallow claude api.anthropic.com\ndeny codex a.example.com\n") ?? fw.Policy.empty()
+    let h = deny_hosts(p)
+    assert h.len() == 1
+    assert h[0] == "a.example.com"
+    let t = nft_script(["1.2.3.4", "5.6.7.8"], [])
+    assert t.contains("table inet bloodfw")
+    assert t.contains("elements = { 1.2.3.4, 5.6.7.8 }")
+    assert t.contains("ip daddr @tele4 counter reject")
+    assert !t.contains("ufw")
+}

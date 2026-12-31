@@ -1,0 +1,224 @@
+/// What the gate is doing right now, as it publishes it once a second. The gate writes it; `bloodfw status`,
+/// the window and the MCP server read it with `parse_state`, so they all give the same answer.
+///
+///   $XDG_RUNTIME_DIR/bloodfw/state.json            everything (no connections)
+///   $XDG_RUNTIME_DIR/bloodfw/view/APP/state.json   only what APP may see: its mode, its rules, its connections
+///
+/// Version 1, one JSON object:
+///   v, time (unix seconds), gate (version),
+///   rules {ok, error}          error is "" when ok; else the gate still runs the last rules it could read
+///   default_mode               the mode of apps without a line of their own
+///   listeners [{app, at}]
+///   apps [{app, mode, open, allowed, blocked}]     counts since the gate started
+/// and only in a view:
+///   rules_lines [str]          the lines of the rules in use that concern this app
+///   recent [{host, port, verdict, reason, ts}]     its own last 200 connections, oldest first
+namespace fw
+
+pub const STATE_VERSION: u64 = 1
+pub const GATE_VERSION: str = "0.8.0"
+/// Older than this many seconds, the gate is taken to be stopped.
+pub const STATE_STALE: u64 = 5
+pub const STATE_RECENT: u64 = 200
+
+pub struct AppState { pub app: str, pub mode: Mode, pub open: u64, pub allowed: u64, pub blocked: u64 }
+pub struct Listening { pub app: str, pub at: str }
+pub struct Seen { pub host: str, pub port: u64, pub verdict: str, pub reason: str, pub ts: u64 }
+
+pub struct State {
+    pub time: u64, pub gate: str, pub rules_ok: bool, pub error: str,
+    pub listeners: Vec<Listening>, pub apps: Vec<AppState>,
+    pub rules_lines: Vec<str>, pub recent: Vec<Seen>,
+    /// The mode of an app without a line of its own, in the rules in use ("" when the gate did not say).
+    pub default_mode: str = "",
+}
+
+pub fn mode_text(m: Mode) -> str { match m { .Shield => "shield", .Strict => "strict", .Offline => "offline", .Off => "off" } }
+
+/// A name that is safe as a folder of its own.
+pub fn is_app_name(app: str) -> bool {
+    if app.is_empty() || app.len() > 64 { return false }
+    for i in 0..app.len() {
+        let c = app.byte(i)
+        if !(std.text.is_ascii_lower(c) || std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+fn put(mut out: std.bytes.Bytes, lead: str, s: str) {
+    out.push_str(lead)
+    std.json.push_str(mut out, s)
+}
+
+fn num_after(mut out: std.bytes.Bytes, lead: str, n: u64) {
+    out.push_str(lead)
+    out.push_u64(n)
+}
+
+/// `view` adds the parts only one app may see.
+pub fn encode_state(s: State, view: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    num_after(mut out, "{\"v\":", STATE_VERSION)
+    num_after(mut out, ",\"time\":", s.time)
+    put(mut out, ",\"gate\":", s.gate)
+    out.push_str(if s.rules_ok { ",\"rules\":{\"ok\":true" } else { ",\"rules\":{\"ok\":false" })
+    put(mut out, ",\"error\":", s.error)
+    out.push_str("}")
+    if !s.default_mode.is_empty() { put(mut out, ",\"default_mode\":", s.default_mode) }
+    out.push_str(",\"listeners\":[")
+    for i in 0..s.listeners.len() {
+        put(mut out, if i == 0 { "{\"app\":" } else { ",{\"app\":" }, s.listeners[i].app)
+        put(mut out, ",\"at\":", s.listeners[i].at)
+        out.push_str("}")
+    }
+    out.push_str("],\"apps\":[")
+    for i in 0..s.apps.len() {
+        put(mut out, if i == 0 { "{\"app\":" } else { ",{\"app\":" }, s.apps[i].app)
+        put(mut out, ",\"mode\":", mode_text(s.apps[i].mode))
+        num_after(mut out, ",\"open\":", s.apps[i].open)
+        num_after(mut out, ",\"allowed\":", s.apps[i].allowed)
+        num_after(mut out, ",\"blocked\":", s.apps[i].blocked)
+        out.push_str("}")
+    }
+    out.push_str("]")
+    if view {
+        out.push_str(",\"rules_lines\":[")
+        for i in 0..s.rules_lines.len() { put(mut out, if i == 0 { "" } else { "," }, s.rules_lines[i]) }
+        out.push_str("],\"recent\":[")
+        for i in 0..s.recent.len() {
+            put(mut out, if i == 0 { "{\"host\":" } else { ",{\"host\":" }, s.recent[i].host)
+            num_after(mut out, ",\"port\":", s.recent[i].port)
+            put(mut out, ",\"verdict\":", s.recent[i].verdict)
+            put(mut out, ",\"reason\":", s.recent[i].reason)
+            num_after(mut out, ",\"ts\":", s.recent[i].ts)
+            out.push_str("}")
+        }
+        out.push_str("]")
+    }
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+fn text_of(v: std.json.Value, key: str) -> str { (v.get(key) ?? std.json.Value.Null).as_str() ?? "" }
+fn number_of(v: std.json.Value, key: str) -> u64 { (v.get(key) ?? std.json.Value.Null).as_u64() ?? 0 }
+
+fn items_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let list = v.get(key) ?? std.json.Value.Null
+    if list is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// None for anything that is not a whole state of this version.
+pub fn parse_state(text: str) -> Option<State> {
+    let raw = std.bytes.of_str(text)
+    let root = try { std.json.decode_value_bytes(raw.view_of(), 32)? } catch { std.json.Bad { .. } => { return .None } }
+    if number_of(root, "v") != STATE_VERSION { return .None }
+    let rules = root.get("rules") ?? std.json.Value.Null
+    let s = State {
+        time: number_of(root, "time"), gate: text_of(root, "gate"),
+        rules_ok: (rules.get("ok") ?? std.json.Value.Null).as_bool() ?? false, error: text_of(rules, "error"),
+        listeners: [], apps: [], rules_lines: [], recent: [], default_mode: text_of(root, "default_mode"),
+    }
+    for l in items_of(root, "listeners") { s.listeners.push(Listening { app: text_of(l, "app"), at: text_of(l, "at") }) }
+    for a in items_of(root, "apps") {
+        let .Some(mode) = parse_mode(text_of(a, "mode")) else { return .None }
+        s.apps.push(AppState { app: text_of(a, "app"), mode, open: number_of(a, "open"), allowed: number_of(a, "allowed"), blocked: number_of(a, "blocked") })
+    }
+    for l in items_of(root, "rules_lines") { s.rules_lines.push(l.as_str() ?? "") }
+    for c in items_of(root, "recent") {
+        s.recent.push(Seen { host: text_of(c, "host"), port: number_of(c, "port"), verdict: text_of(c, "verdict"), reason: text_of(c, "reason"), ts: number_of(c, "ts") })
+    }
+    .Some(s)
+}
+
+/// True when the state was written just now, so the gate is running.
+pub fn gate_running(s: Option<State>, now: u64) -> bool {
+    match s { .Some(x) => now <= x.time + STATE_STALE, .None => false }
+}
+
+/// True when `gate.alive` (the time in seconds, which every version writes once a second) is fresh. With no fresh
+/// state beside it, a gate runs that does not say what it does: an older version during an update, for example.
+pub fn alive_now(text: str, now: u64) -> bool {
+    let t = (try std.num.parse_i64(text.trim())).ok() ?? 0
+    t > 0 && now <= t.to_u64() + STATE_STALE
+}
+
+/// Said when a gate runs that does not publish its state. It may be letting traffic through.
+pub const GATE_SILENT: str = "running, but it does not say what it does (an older version?), so nobody can tell from here what is filtered; restart it: bloodfw-setup --restart"
+
+/// The default mode to show: what the gate enforces, else what a good rules file says, else unknown.
+pub fn default_word(enforced: str, seen: Seeing, p: Policy) -> str {
+    if !enforced.is_empty() && (seen.running || !seen.file_ok) { enforced } else if seen.file_ok { mode_text(p.default_mode) } else { "unknown" }
+}
+
+/// The mode to show for one row of `status_rows`: unknown when neither the gate nor the file says.
+pub fn row_word(row: AppState, published: [AppState], seen: Seeing) -> str {
+    let told = for a in published { if a.app == row.app { break true } } else { false }
+    if seen.file_ok || told { mode_text(row.mode) } else { "unknown" }
+}
+
+/// Why this rules text cannot be used, or "". `.None` is a file that is not there; an unreadable one is the
+/// caller's to report with `RULES_UNREADABLE`.
+pub const RULES_MISSING: str = "rules file is missing"
+pub const RULES_UNREADABLE: str = "rules file cannot be read"
+
+pub fn rules_error(text: str) -> str {
+    try { let _ = parse_rules(text)?; "" } catch { e => bad_rule_message(e) }
+}
+
+/// The one sentence for a running gate whose rules file it cannot use.
+pub fn older_rules(error: str) -> str { "$error, so the gate is still running on older rules" }
+
+/// The lines of a rules file that concern `app`: its own, those for every app, and `no-blocklist`.
+pub fn app_lines(text: str, app: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let w = split_words(t)
+        if (w.len() == 1 && w[0] == "no-blocklist") || (w.len() > 1 && (w[1] == app || w[1] == "*")) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The rules one app's view holds, as a rules file that can be asked questions.
+pub fn view_rules(lines: Vec<str>) -> str {
+    let out = ""
+    for l in lines { out.push(l); out.push("\n") }
+    // The view leaves out other apps' deny lines, so there may be none left.
+    if rules_error(out) != "" { out.push("no-blocklist\n") }
+    out
+}
+
+/// What is wrong with the rules, or "": the file as it is now, else what the gate last said about it.
+pub fn rules_problem(file_error: str, running: bool, gate_error: str) -> str {
+    let e = if !file_error.is_empty() { file_error } else if running { gate_error } else { "" }
+    if e.is_empty() { "" } else if running { older_rules(e) } else { e.clone() }
+}
+
+/// What a reader knows: whether the gate runs, and whether the rules file can be used.
+@derive(Copy) pub struct Seeing { pub running: bool, pub file_ok: bool }
+
+/// One line per app, the same for every reader. `published` is the state's apps. The mode is the one the gate
+/// enforces while it runs, or while the file cannot say; else the file's. Counts are the gate's last.
+pub fn status_rows(published: [AppState], seen: Seeing, p: Policy) -> Vec<AppState> {
+    let running = seen.running
+    let file_ok = seen.file_ok
+    let names = known_apps()
+    for a in published { if !names.contains(a.app) { names.push(a.app.clone()) } }
+    for m in p.modes { if m.app != "*" && !names.contains(m.app) { names.push(m.app.clone()) } }
+    let out: Vec<AppState> = []
+    for n in names {
+        let row = AppState { app: n.clone(), mode: mode_for(p, n), open: 0, allowed: 0, blocked: 0 }
+        for a in published {
+            if a.app != n { continue }
+            if running || !file_ok { row.mode = a.mode }
+            row.open = if running { a.open } else { 0 }
+            row.allowed = a.allowed
+            row.blocked = a.blocked
+        }
+        out.push(move row)
+    }
+    out
+}

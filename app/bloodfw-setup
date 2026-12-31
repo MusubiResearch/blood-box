@@ -1,0 +1,800 @@
+#!/usr/bin/python3 -I
+"""Blood Firewall: per-user setup, update and remove. Run `bloodfw-setup --help`.
+
+The programs stay where the package put them, owned by root. Setup only turns on the packaged user
+service and points your shell, T3 Code and MCP settings at them. Every file it changes or moves is noted
+in ~/.local/state/bloodfw/setup, with a backup.
+"""
+import contextlib, fcntl, glob, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+
+if sys.version_info < (3, 11):
+    sys.exit("bloodfw-setup: needs Python 3.11 or newer")
+import tomllib
+
+USAGE = """bloodfw-setup                  set up for your user and start the gate
+  --t3                         also run T3 Code's Claude and Codex in the box (close T3 Code first)
+  --mcp                        also give Claude Code and Codex the read-only firewall tools
+  --restart                    restart a running gate (running agents lose their connection)
+  --shell bash|zsh|fish        use this shell instead of $SHELL
+bloodfw-setup --undo           take everything out again; rules and logs stay"""
+
+UNIT = "bloodfw-gate"
+BEGIN, END = "# >>> blood-firewall >>>", "# <<< blood-firewall <<<"
+NOTE = "# claude and codex run inside the Blood Firewall box (BLOODFW_BYPASS=1 to skip). Remove with: bloodfw-setup --undo"
+# Lines written by setup 0.7.0 and older.
+OLD_NOTE = "# Blood Security Box: claude and codex run inside the Blood Firewall box (BLOODFW_BYPASS=1 to skip)"
+OLD_LINE = re.compile(r'^export PATH="[^"]*/(bloodfw|blood-security-box)/wrap:\$PATH"\s*$')
+WRAPS = re.compile(r"/(bloodfw|blood-security-box)/wrap(?![\w-])")  # any wrapper folder, of this or an older install
+MCP_NAME = "blood-firewall"
+
+class Stop(Exception):
+    pass
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def checkpoint(name):
+    """Tests stop setup here to prove that a half-done install can be finished or undone."""
+    if os.environ.get("BLOODFW_SETUP_DIE_AT") == name:
+        os._exit(9)
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        return f.read()
+
+
+def write(path, text, mode=None):
+    """Write in one step. A symlink stays a symlink; its target is replaced. File permissions are kept."""
+    target = os.path.realpath(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if mode is None:
+        mode = stat.S_IMODE(os.stat(target).st_mode) if os.path.exists(target) else 0o644
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".bloodfw-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+class Setup:
+    def __init__(self):
+        self.home = os.environ.get("HOME", "")
+        if not os.path.isabs(self.home) or not os.path.isdir(self.home):
+            raise Stop("HOME is not set to a folder")
+        h = self.home
+        prefix = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        self.lib = f"{prefix}/lib/blood-security-box"
+        self.share = f"{prefix}/share/blood-security-box"
+        self.packaged_unit = f"{prefix}/lib/systemd/user/{UNIT}.service"
+        self.gate = f"{self.lib}/bin/bloodfw-gate"
+        self.wrap = f"{self.lib}/wrap"
+        self.mcp = f"{prefix}/bin/bloodfw-mcp"
+        self.state = f"{h}/.local/state/bloodfw/setup"
+        self.backups = f"{self.state}/backups"
+        self.manifest = f"{self.state}/manifest.json"
+        self.rules = f"{h}/.config/bloodfw/rules"
+        self.log = f"{h}/.local/state/bloodfw/gate.jsonl"
+        self.config = os.environ.get("XDG_CONFIG_HOME") or f"{h}/.config"
+        # An install made by hand: these would win over the package.
+        self.own_unit = f"{self.config}/systemd/user/{UNIT}.service"
+        self.own_wrap = f"{h}/.local/share/bloodfw/wrap"
+        self.own_mcp = f"{h}/.local/bin/bloodfw-mcp"
+        self.t3 = f"{h}/.t3/userdata/settings.json"
+        self.codex = f"{os.environ.get('CODEX_HOME') or h + '/.codex'}/config.toml"
+        self.claude_json = f"{os.environ.get('CLAUDE_CONFIG_DIR') or h}/.claude.json"
+        self.m = {"format": 2, "changes": {}, "moved": []}
+        if os.path.exists(self.manifest):
+            try:
+                self.m = json.loads(read(self.manifest))
+            except ValueError:
+                raise Stop(f"the setup record is damaged: {self.manifest}. Nothing was changed.")
+        self.saved = json.dumps(self.m, sort_keys=True)
+
+    # ---------- record and backups ----------
+
+    def save(self):
+        now = json.dumps(self.m, sort_keys=True)
+        if now != self.saved:
+            write(self.manifest, json.dumps(self.m, indent=2) + "\n", 0o600)
+            self.saved = now
+
+    def change(self, key):
+        return self.m["changes"].setdefault(key, {"backups": []})
+
+    def backup(self, key, path):
+        """Copy a file that is about to change. A backup is never overwritten."""
+        entry = self.change(key)
+        entry["path"] = path
+        if os.path.exists(path):
+            os.makedirs(self.backups, mode=0o700, exist_ok=True)
+            fd, copy = tempfile.mkstemp(dir=self.backups, prefix=f"{time.strftime('%Y%m%d-%H%M%S')}-{os.path.basename(path)}.")
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                out.write(src.read())
+            entry["backups"].append(copy)
+        self.save()
+
+    # ---------- programs ----------
+
+    def which(self, name):
+        """The real program: never one of the firewall's own wrappers."""
+        dirs = [d for d in os.environ.get("PATH", "").split(":")
+                if d and not WRAPS.search(d) and not d.endswith("/jail/wrap")]
+        return shutil.which(name, path=":".join(dirs))
+
+    def run(self, *args, env=None):
+        try:
+            return subprocess.run(list(args), capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return subprocess.CompletedProcess(args, 127, "", str(e))
+
+    def systemctl(self, *args):
+        return self.run("systemctl", "--user", *args)
+
+    def active(self):
+        return self.systemctl("is-active", "--quiet", UNIT).returncode == 0
+
+    def enabled(self):
+        return self.systemctl("is-enabled", "--quiet", UNIT).returncode == 0
+
+    def preflight(self):
+        if os.environ.get("BLOODFW_APP") or os.path.exists("/run/systemd/resolve/.bloodfw-box"):
+            raise Stop("this is running inside the firewall's box. Run it from a normal terminal.")
+        if os.geteuid() == 0:
+            raise Stop("run this as your own user, not as root")
+
+    def check_install(self, a):
+        """Everything that can be checked is checked before the first change."""
+        missing = [p for p in [f"{self.share}/default.rules", self.packaged_unit,
+                               os.path.join(os.path.dirname(self.packaged_unit), "bloodfw-login.service"),
+                               *(f"{self.lib}/bin/{n}" for n in ("bloodfw", "bloodfw-gate", "bloodfw-mcp", "bloodfw-box-exec", "bloodfw-login")),
+                               *(f"{self.wrap}/{n}" for n in ("claude", "codex", "t3-claude", "t3-codex"))]
+                   if not os.path.isfile(p)]
+        if missing:
+            raise Stop("the package is not complete. Missing:\n  " + "\n  ".join(missing)
+                       + "\nInstall it first (see README.md, Install). Setup does not run from the source folder.")
+        if not shutil.which("bwrap"):
+            raise Stop("bubblewrap is missing: sudo pacman -S bubblewrap")
+        if not os.environ.get("XDG_RUNTIME_DIR"):
+            raise Stop("XDG_RUNTIME_DIR is not set. Run this in your own login session.")
+        if not shutil.which("systemctl") or self.systemctl("show-environment").returncode != 0:
+            raise Stop("cannot reach your user service manager (systemctl --user). Run this in your own login session.")
+        if a["t3"]:
+            if not os.path.isfile(self.t3):
+                raise Stop(f"--t3: no T3 Code settings at {self.t3}. Start T3 Code once, close it, and run this again.")
+            self.load_t3()
+        elif os.path.isfile(self.t3) and WRAPS.search(read(self.t3)):
+            self.load_t3()
+        if a["mcp"]:
+            if not self.which("claude") and not self.which("codex"):
+                raise Stop("--mcp: neither claude nor codex was found")
+            if os.path.exists(self.codex):
+                self.load_toml()
+            self.load_claude()
+        elif os.path.exists(self.codex) and self.own_mcp in read(self.codex):
+            self.load_toml()
+
+    # ---------- an install made by hand ----------
+
+    def by_hand(self):
+        """Files of an earlier hand-made install. Links that lead into this package are not one."""
+        paths = [*(f"{self.home}/.local/bin/{n}" for n in ("bloodfw", "bloodfw-gate", "bloodfw-mcp", "bloodfw-gui")),
+                 self.own_unit, self.own_unit + ".d", self.own_wrap]
+        package = (os.path.realpath(self.lib), os.path.realpath(self.packaged_unit))
+        return [p for p in paths if os.path.lexists(p) and not os.path.realpath(p).startswith(package)]
+
+    def move_aside(self):
+        found = self.by_hand()
+        if found:
+            say("Found an earlier install made by hand. It would win over the package, so it is moved aside:")
+            keep = f"{self.state}/moved/{time.time_ns()}"
+            if self.own_unit in found and self.enabled():
+                self.systemctl("disable", UNIT)  # without --now: a running gate keeps running
+            for path in found:
+                to = f"{keep}/{os.path.relpath(path, self.home)}"
+                self.m["moved"].append({"from": path, "to": to})
+                self.save()
+                os.makedirs(os.path.dirname(to), mode=0o700, exist_ok=True)
+                shutil.move(path, to)
+                checkpoint("moved")
+                say(f"  {path}  ->  {to}")
+            self.systemctl("daemon-reload")
+        # Terminals that are already open still have the old wrapper folder on PATH. Keep them in the box.
+        if any(r["from"] == self.own_wrap for r in self.m["moved"]) and not os.path.lexists(self.own_wrap):
+            os.symlink(self.wrap, self.own_wrap)
+            say(f"  {self.own_wrap} now links to the package's wrappers, so terminals already open stay boxed.")
+
+    # ---------- service ----------
+
+    def stale(self):
+        """True if the running gate is not the installed program (updated, or an earlier install). None: cannot tell."""
+        pid = self.systemctl("show", "-p", "MainPID", "--value", UNIT).stdout.strip()
+        try:
+            return os.readlink(f"/proc/{int(pid)}/exe") != os.path.realpath(self.gate) if int(pid) > 0 else None
+        except (OSError, ValueError):
+            return None
+
+    def start_gate(self, restart):
+        os.makedirs(os.path.dirname(self.log), exist_ok=True)
+        running = self.active()
+        if self.systemctl("show", "-p", "NeedDaemonReload", "--value", UNIT).stdout.strip() == "yes" or not self.enabled():
+            if self.systemctl("daemon-reload").returncode != 0:
+                raise Stop("systemctl --user daemon-reload failed")
+        if not self.enabled() and self.systemctl("enable", UNIT).returncode != 0:
+            raise Stop(f"could not enable {UNIT}. Nothing was pointed at the box.")
+        verb = "start" if not running else "restart" if restart else None
+        if verb:
+            r = self.systemctl(verb, UNIT)
+            if r.returncode != 0:
+                raise Stop(f"could not {verb} the gate: {r.stderr.strip()}\nSee: journalctl --user -u {UNIT}")
+        sock = f"{os.environ['XDG_RUNTIME_DIR']}/bloodfw/claude.sock"
+        for _ in range(50):
+            if self.active() and os.path.exists(sock):
+                break
+            time.sleep(0.1)
+        else:
+            raise Stop(f"the gate did not come up, so nothing new was pointed at the box. Check your rules ({self.rules})\n"
+                       f"and see: journalctl --user -u {UNIT}. Then run bloodfw-setup again, or bloodfw-setup --undo.")
+        stale = False if verb else self.stale()
+        if stale is not False:
+            say("The running gate still has the old program." if stale else "Cannot tell which program the running gate has.")
+            say("  claude and codex keep working through it, with its old behaviour. When you are ready: bloodfw-setup --restart")
+            say("  Until then, if your rules have a line it does not know, it ignores your rule changes and keeps the last ones.")
+            say("  Running agents lose their connection then and must be restarted.")
+        elif verb == "restart":
+            say("Gate restarted. Restart any running agent: it lost its connection.")
+        else:
+            say("Gate running.")
+
+    # ---------- shell ----------
+
+    def rc_files(self):
+        h = self.home
+        return {"bash": f"{h}/.bashrc", "zsh": f"{os.environ.get('ZDOTDIR') or h}/.zshrc",
+                "fish": f"{self.config}/fish/config.fish"}
+
+    def shell_line(self, shell):
+        """Does nothing if the package has been removed."""
+        if shell == "fish":
+            return f'if test -d "{self.wrap}"; fish_add_path --path --prepend --move "{self.wrap}"; end'
+        return f'if [ -d "{self.wrap}" ]; then export PATH="{self.wrap}:$PATH"; fi'
+
+    def install_shell(self, shell):
+        files = self.rc_files()
+        if shell not in files:
+            say(f"Your shell ({shell or 'unknown'}) is not set up automatically. Add this line to its startup file:")
+            say(f"  {self.shell_line('sh')}")
+            say("claude and codex are NOT boxed in your terminal until you do.")
+            return
+        path, key = files[shell], f"shell:{files[shell]}"
+        text = read(path) if os.path.exists(path) else ""
+        clean = drop_old_lines(text)
+        line = self.shell_line(shell)
+        for old in text.splitlines():
+            if OLD_LINE.match(old):
+                say(f"Replacing this line in {path}: {old}")
+                self.change(key).setdefault("replaced", []).append(old)
+        if BEGIN in clean.splitlines():
+            if line not in clean.splitlines():
+                say(f"You changed the Blood Firewall block in {path}. Left as it is.")
+            if clean != text:
+                self.backup(key, path)
+                write(path, clean)
+            return
+        entry = self.change(key)
+        entry["created"] = not os.path.exists(path)
+        entry["added_newline"] = bool(clean) and not clean.endswith("\n")
+        self.backup(key, path)
+        write(path, append_block(clean, [NOTE, line]))
+        say(f"claude and codex run in the box in new terminals ({path}).")
+
+    def undo_shell(self, problems):
+        h = self.home
+        for path in dict.fromkeys([*self.rc_files().values(), f"{h}/.bash_profile", f"{h}/.profile",
+                                   *(k[6:] for k in self.m["changes"] if k.startswith("shell:"))]):
+            if not os.path.exists(path):
+                continue
+            key, text = f"shell:{path}", read(path)
+            entry = self.m["changes"].get(key, {})
+            ours = {BEGIN, END, NOTE, self.shell_line("bash"), self.shell_line("fish")}
+            clean = drop_old_lines(drop_block(text, ours))
+            if entry.get("added_newline") and clean.endswith("\n") and clean != text:
+                clean = clean[:-1]
+            if clean != text:
+                self.backup(key, path)
+                if entry.get("created") and not clean.strip():
+                    os.unlink(path)
+                else:
+                    write(path, clean)
+                say(f"Removed the PATH line from {path}.")
+            for n, line in enumerate(clean.splitlines(), 1):
+                if not line.lstrip().startswith("#") and WRAPS.search(line):
+                    problems.append(f"{path} line {n} still puts the box on PATH. Setup did not write it that way, so delete it yourself: {line.strip()}")
+
+    # ---------- T3 Code ----------
+
+    def load_t3(self):
+        try:
+            d = json.loads(read(self.t3))
+            assert isinstance(d, dict)
+            for p in ("claudeAgent", "codex"):
+                assert isinstance(dig(d, ["providerInstances", p, "config"]), (dict, type(None)))
+            return d
+        except (ValueError, AssertionError, TypeError, AttributeError):
+            raise Stop(f"{self.t3} is not valid T3 Code settings. Nothing in it was changed.")
+
+    def dump_t3(self, d):
+        old = read(self.t3)
+        indent = re.match(r"\{\r?\n([ \t]+)", old)
+        text = json.dumps(d, indent=indent.group(1) if indent else None, ensure_ascii=False,
+                          separators=None if indent else (",", ":")) + ("\n" if old.endswith("\n") else "")
+        json.loads(text)
+        write(self.t3, text)
+
+    def is_ours(self, value):
+        return isinstance(value, str) and bool(WRAPS.search(value))
+
+    def record_real(self, provider, real):
+        path = f"{self.home}/.config/bloodfw/t3-{provider}-real"
+        key = f"t3-real:{provider}"
+        if os.path.exists(path) and read(path) == real + "\n":
+            return
+        self.backup(key, path)
+        self.change(key)["content"] = real + "\n"
+        self.save()
+        write(path, real + "\n")
+
+    def install_t3(self, asked):
+        """With --t3, box both. Without it, only repoint entries that lead to an earlier install."""
+        if not os.path.isfile(self.t3) or not (asked or WRAPS.search(read(self.t3))):
+            return
+        d, changed = self.load_t3(), []
+        for provider, name in (("claudeAgent", "claude"), ("codex", "codex")):
+            keys = ["providerInstances", provider, "config", "binaryPath"]
+            old = dig(d, keys)
+            custom = isinstance(old, str) and os.path.isabs(old) and not self.is_ours(old)
+            if old in (f"{self.wrap}/{name}", f"{self.wrap}/t3-{name}") or not (asked or self.is_ours(old)):
+                continue
+            if name == "codex":
+                real = old if custom else self.which("codex")
+                if not real:
+                    say("T3 Code: codex was not found, so Codex in T3 Code was left alone.")
+                    continue
+            else:
+                real = old if custom else None
+            entry = self.change("t3").setdefault(provider, {})
+            if not self.is_ours(old) and old != entry.get("new"):
+                entry["had"], entry["old"] = old is not None, old
+            entry["new"] = f"{self.wrap}/t3-{name}" if real else f"{self.wrap}/{name}"
+            made, at = [], d
+            for i, k in enumerate(keys[:-1]):
+                if k not in at:
+                    at[k] = {}
+                    made.append(keys[:i + 1])
+                at = at[k]
+            entry.setdefault("created", made)
+            if self.is_ours(old):
+                entry["replaced"] = old
+                say(f"T3 Code pointed at {old}")
+            at["binaryPath"] = entry["new"]
+            if real:
+                self.record_real(name, real)
+            changed.append(name)
+        if changed:
+            checkpoint("t3-real")
+            self.backup("t3", self.t3)
+            self.dump_t3(d)
+            say(f"T3 Code now runs {' and '.join(changed)} in the box. Start T3 Code again.")
+        if not asked:
+            return
+        lines = read(self.rules).splitlines()
+        add = [l for l in ("local claude 3773", "local codex 3773") if l not in lines]
+        if add:
+            text = read(self.rules)
+            self.backup("rules", self.rules)
+            self.change("rules")["added"] = sorted(set(self.change("rules").get("added", []) + add))
+            self.save()
+            write(self.rules, text + ("" if text.endswith("\n") else "\n") + "\n".join(add) + "\n")
+            say("Rules: the box may now reach T3 Code on this computer (port 3773).")
+
+    def undo_t3(self, problems):
+        if os.path.exists(self.t3):
+            try:
+                d = self.load_t3()
+            except Stop:
+                if WRAPS.search(read(self.t3)):
+                    problems.append(f"{self.t3} cannot be read as settings and still points at the box. Fix it by hand: remove the binaryPath entries.")
+                d = None
+            changed, kept = False, self.m["changes"].get("t3", {})
+            for provider, name in (("claudeAgent", "claude"), ("codex", "codex")):
+                if d is None:
+                    break
+                keys = ["providerInstances", provider, "config", "binaryPath"]
+                value, entry = dig(d, keys), kept.get(provider, {})
+                if self.is_ours(value):
+                    at = dig(d, keys[:-1])
+                    if entry.get("had"):
+                        at["binaryPath"] = entry["old"]
+                    else:
+                        del at["binaryPath"]
+                        for path in reversed(entry.get("created", [])):
+                            if dig(d, path) == {}:
+                                del dig(d, path[:-1])[path[-1]]
+                    changed = True
+                elif entry and value != entry.get("old"):
+                    say(f"T3 Code: you changed the {name} program path yourself, so it stays: {value}")
+            if changed:
+                self.backup("t3", self.t3)
+                self.dump_t3(d)
+                say("T3 Code settings are back. Start T3 Code again.")
+        for name in ("claude", "codex"):
+            path = f"{self.home}/.config/bloodfw/t3-{name}-real"
+            entry = self.m["changes"].get(f"t3-real:{name}")
+            if entry and os.path.exists(path) and read(path) == entry.get("content"):
+                os.unlink(path)
+
+    # ---------- MCP ----------
+
+    def load_toml(self):
+        try:
+            return tomllib.loads(read(self.codex))
+        except (tomllib.TOMLDecodeError, UnicodeError):
+            raise Stop(f"{self.codex} is not valid TOML. Nothing in it was changed.")
+
+    def load_claude(self):
+        if not os.path.exists(self.claude_json):
+            return None
+        try:
+            return json.loads(read(self.claude_json)).get("mcpServers", {}).get(MCP_NAME)
+        except (ValueError, AttributeError):
+            raise Stop(f"{self.claude_json} cannot be read. Nothing in it was changed.")
+
+    def claude_env(self):
+        dirs = [d for d in os.environ.get("PATH", "").split(":") if not WRAPS.search(d)]
+        return {**os.environ, "BLOODFW_BYPASS": "1", "PATH": ":".join(dirs)}
+
+    def repoint_mcp(self):
+        """MCP entries naming the hand-made bloodfw-mcp, which was moved aside, now name the package's."""
+        if not any(r["from"] == self.own_mcp for r in self.m["moved"]):
+            return
+        try:
+            have = self.load_claude()
+        except Stop:
+            have = None
+        entry = self.m["changes"].get("claude_mcp", {})
+        # "repoint" stays set if setup stopped between the remove and the add.
+        if have is not None and have.get("command") == self.own_mcp or have is None and entry.get("repoint"):
+            claude = self.which("claude")
+            if claude:
+                self.backup("claude_mcp", self.claude_json)
+                self.change("claude_mcp")["repoint"] = True
+                self.save()
+                if have is not None:
+                    self.run(claude, "mcp", "remove", "-s", "user", MCP_NAME, env=self.claude_env())
+                    checkpoint("mcp-removed")
+                self.run(claude, "mcp", "add", "-s", "user", MCP_NAME, "--", self.mcp, env=self.claude_env())
+            if (self.load_claude() or {}).get("command") == self.mcp:
+                self.change("claude_mcp")["repoint"] = False
+                self.save()
+                say("Claude Code's firewall tools now use the package.")
+            else:
+                say(f"Claude Code still needs the firewall tools repointed: claude mcp remove -s user {MCP_NAME}, then bloodfw-setup --mcp")
+        if os.path.exists(self.codex) and self.own_mcp in read(self.codex):
+            data, text = self.load_toml(), read(self.codex)
+            if data.get("mcp_servers", {}).get(MCP_NAME, {}).get("command") != self.own_mcp:
+                return
+            new = text.replace(json.dumps(self.own_mcp), json.dumps(self.mcp)).replace(f"'{self.own_mcp}'", f"'{self.mcp}'")
+            data["mcp_servers"][MCP_NAME]["command"] = self.mcp
+            try:
+                ok = tomllib.loads(new) == data
+            except tomllib.TOMLDecodeError:
+                ok = False
+            if ok:
+                self.backup("codex_mcp", self.codex)
+                write(self.codex, new)
+                say("Codex's firewall tools now use the package.")
+            else:
+                say(f"Codex still names {self.own_mcp} in {self.codex}. Change it to {self.mcp}")
+
+    def install_mcp(self):
+        claude = self.which("claude")
+        if claude:
+            have = self.load_claude()
+            if have is None:
+                self.backup("claude_mcp", self.claude_json)
+                r = self.run(claude, "mcp", "add", "-s", "user", MCP_NAME, "--", self.mcp, env=self.claude_env())
+                if r.returncode != 0:
+                    raise Stop(f"claude mcp add failed: {(r.stderr or r.stdout).strip()}")
+                say("Firewall tools added to Claude Code.")
+            elif not str(have.get("command", "")).endswith("/bloodfw-mcp"):
+                say(f"Claude Code already has a different '{MCP_NAME}' entry. Left as it is.")
+        checkpoint("claude-mcp")
+        if not (self.which("codex") or os.path.exists(self.codex)):
+            return
+        text = read(self.codex) if os.path.exists(self.codex) else ""
+        data = self.load_toml() if text else {}
+        have = data.get("mcp_servers", {}).get(MCP_NAME)
+        if have is not None:
+            if not str(have.get("command", "")).endswith("/bloodfw-mcp"):
+                say(f"Codex already has a different '{MCP_NAME}' entry. Left as it is.")
+            return
+        new = append_block(text, [f"[mcp_servers.{MCP_NAME}]", f"command = {json.dumps(self.mcp)}", "args = []"])
+        want = {**data, "mcp_servers": {**data.get("mcp_servers", {}), MCP_NAME: {"command": self.mcp, "args": []}}}
+        try:
+            ok = tomllib.loads(new) == want
+        except tomllib.TOMLDecodeError:
+            ok = False
+        if not ok:
+            say(f"Codex: {self.codex} is written in a way setup cannot add to safely. Add the server by hand: command = {self.mcp}")
+            return
+        entry = self.change("codex_mcp")
+        entry["created"] = not os.path.exists(self.codex)
+        entry["added_newline"] = bool(text) and not text.endswith("\n")
+        self.backup("codex_mcp", self.codex)
+        write(self.codex, new)
+        say("Firewall tools added to Codex.")
+
+    def undo_mcp(self, problems):
+        by_hand = f"claude mcp remove -s user {MCP_NAME}"
+        try:
+            have = self.load_claude()
+            if have is not None and str(have.get("command", "")).endswith("/bloodfw-mcp"):
+                claude = self.which("claude")
+                if claude:
+                    self.backup("claude_mcp", self.claude_json)
+                    self.run(claude, "mcp", "remove", "-s", "user", MCP_NAME, env=self.claude_env())
+                if self.load_claude() is not None:
+                    problems.append(f"Claude Code still has the '{MCP_NAME}' entry. Remove it with: {by_hand}")
+                else:
+                    say("Removed the firewall tools from Claude Code.")
+        except Stop:
+            problems.append(f"{self.claude_json} cannot be read, so the Claude Code entry was not checked. Run: {by_hand}")
+        if not os.path.exists(self.codex):
+            return
+        by_hand = f"Delete the [mcp_servers.{MCP_NAME}] section from {self.codex}"
+        try:
+            data = self.load_toml()
+        except Stop:
+            if MCP_NAME in read(self.codex):
+                problems.append(f"{self.codex} is not valid TOML. {by_hand}.")
+            return
+        have = data.get("mcp_servers", {}).get(MCP_NAME)
+        if have is None or not str(have.get("command", "")).endswith("/bloodfw-mcp"):
+            return
+        entry = self.m["changes"].get("codex_mcp", {})
+        text = read(self.codex)
+        new = drop_table(text, f"mcp_servers.{MCP_NAME}")
+        if entry.get("added_newline") and new.endswith("\n"):
+            new = new[:-1]
+        servers = {k: v for k, v in data["mcp_servers"].items() if k != MCP_NAME}
+        want = {k: v for k, v in data.items() if k != "mcp_servers"}
+        try:
+            got = tomllib.loads(new)
+        except tomllib.TOMLDecodeError:
+            got = None
+        if got is None or got.pop("mcp_servers", {}) != servers or got != want:
+            problems.append(f"Codex: the entry could not be removed without changing other settings. {by_hand}.")
+            return
+        self.backup("codex_mcp", self.codex)
+        if entry.get("created") and not new.strip():
+            os.unlink(self.codex)
+        else:
+            write(self.codex, new)
+        say("Removed the firewall tools from Codex.")
+
+    # ---------- commands ----------
+
+    def install(self, a):
+        if "was_active" not in self.m:
+            self.m["was_active"], self.m["was_enabled"] = self.active(), self.enabled()
+            self.save()
+        os.makedirs(os.path.dirname(self.log), exist_ok=True)
+        if not os.path.exists(self.rules):
+            self.backup("rules", self.rules)
+            write(self.rules, read(f"{self.share}/default.rules"), 0o600)
+            say(f"Starter rules written to {self.rules}")
+        self.move_aside()
+        self.start_gate(a["restart"])
+        checkpoint("gate")
+        self.install_shell(a["shell"] or os.path.basename(os.environ.get("SHELL", "")))
+        checkpoint("shell")
+        self.install_t3(a["t3"])
+        checkpoint("t3")
+        self.repoint_mcp()
+        if a["mcp"]:
+            self.install_mcp()
+        say("Done. Open a new terminal. Check with: bloodfw status")
+        say("Before your first start in the private box, run:")
+        say("  bloodfw box-setup claude")
+        say("  bloodfw box-setup codex")
+        say("What feels different: each agent has its own private home (~/.local/share/bloodfw/homes/APP),")
+        say("so you will log in once inside the box and approve project folders (in a terminal it asks once,")
+        say("or run: bloodfw allow-project APP FOLDER).")
+        if a["t3"]:
+            say("T3 Code starts agents without a terminal, so approve each project folder first with:")
+            say("  bloodfw allow-project claude /path/to/project   (and codex)")
+
+    def put_back(self, problems):
+        """Return the hand-made files to where they were. They stay switched off."""
+        back = []
+        for r in reversed(self.m["moved"]):
+            src, to = r["from"], r["to"]
+            if not os.path.lexists(to):
+                if not os.path.lexists(src):
+                    problems.append(f"the copy of {src} that setup moved aside is missing: {to}")
+                continue
+            if src == self.own_wrap and os.path.islink(src) and os.readlink(src) == self.wrap:
+                os.unlink(src)
+            if os.path.lexists(src):
+                problems.append(f"something new is at {src}, so your earlier one was not put back. It is at {to}")
+                continue
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            shutil.move(to, src)
+            back.append(src)
+        if not back:
+            return
+        self.systemctl("daemon-reload")
+        say("Your earlier hand-made install is back in its files, SWITCHED OFF:")
+        for path in back:
+            say(f"  {path}")
+        old = [line for c in self.m["changes"].values() for line in c.get("replaced", [])]
+        old += [f"T3 Code program path: {e['replaced']}" for e in self.m["changes"].get("t3", {}).values()
+                if isinstance(e, dict) and "replaced" in e]
+        say("To use it again: systemctl --user enable --now bloodfw-gate" + (", and restore by hand:" if old else ""))
+        for line in dict.fromkeys(old):
+            say(f"  {line}")
+
+    def undo(self):
+        found = self.m["changes"] or self.m["moved"] or self.active() or self.enabled()
+        problems = []
+        self.undo_shell(problems)
+        self.undo_t3(problems)
+        self.undo_mcp(problems)
+        if self.active() or self.enabled():
+            r = self.systemctl("disable", "--now", UNIT)
+            if r.returncode != 0 or self.active():
+                problems.append(f"the gate service was not stopped ({r.stderr.strip() or 'still active'}). Run: systemctl --user disable --now {UNIT}")
+            else:
+                say("Gate stopped and switched off.")
+                # A stopped gate leaves its sockets. Without them an open terminal gets a clear "no socket" refusal.
+                for sock in glob.glob(f"{glob.escape(os.environ.get('XDG_RUNTIME_DIR') or '/nonexistent')}/bloodfw/*.sock"):
+                    os.unlink(sock)
+        self.put_back(problems)
+        added = self.m["changes"].get("rules", {}).get("added")
+        if problems:
+            self.save()
+            say("\nNOT EVERYTHING WAS UNDONE:")
+            for p in problems:
+                say(f"  - {p}")
+        elif os.path.exists(self.manifest):
+            os.replace(self.manifest, f"{self.state}/undone-{time.time_ns()}.json")
+            self.saved = json.dumps(self.m, sort_keys=True)
+        say("" if found or self.m["changes"] or problems else "Nothing to undo.")
+        homes = f"{self.home}/.local/share/bloodfw/homes"
+        say(f"Kept: your rules ({self.rules}), logs ({self.log}), and private agent homes ({homes}).")
+        if added:
+            say(f"  The rules still have the lines --t3 added: {', '.join(added)}")
+        if os.path.isdir(self.backups):
+            say(f"Kept: backups of every file that was changed ({self.backups}).")
+        say("Terminals and T3 Code that are already open still try to use the box: close them and open them again.")
+        return 1 if problems else 0
+
+
+def dig(d, keys):
+    for k in keys:
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def append_block(text, lines):
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + ("\n" if text else "") + "\n".join([BEGIN, *lines, END]) + "\n"
+
+
+def drop_block(text, ours):
+    """Remove the marked block. A line the user added inside it stays."""
+    lines = text.splitlines(keepends=True)
+    bare = [l.rstrip("\r\n") for l in lines]
+    while BEGIN in bare and END in bare[bare.index(BEGIN):]:
+        a = bare.index(BEGIN)
+        b = bare.index(END, a)
+        keep = [l for l, s in zip(lines[a:b + 1], bare[a:b + 1]) if s not in ours]
+        if a > 0 and bare[a - 1] == "" and not keep:
+            a -= 1
+        lines[a:b + 1], bare[a:b + 1] = keep, [l.rstrip("\r\n") for l in keep]
+    return "".join(lines)
+
+
+def drop_old_lines(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        s = line.rstrip("\r\n")
+        if s == OLD_NOTE or OLD_LINE.match(s):
+            if out and out[-1].strip() == "":
+                out.pop()
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def drop_table(text, name):
+    """Remove one TOML table and its subtables, with setup's markers if they are still around it."""
+    lines = text.splitlines(keepends=True)
+    head = re.compile(r'^\s*\[\s*mcp_servers\s*\.\s*(["\']?)' + re.escape(name.split(".", 1)[1]) + r'\1\s*(\.[^\]]*)?\]')
+    out, inside, held = [], False, []
+    for line in lines:
+        s = line.strip()
+        if head.match(line):
+            if not inside and out and out[-1].strip() == BEGIN:
+                out.pop()
+                if out and out[-1].strip() == "":
+                    out.pop()
+            inside, held = True, []
+        elif inside and s == END:
+            inside = False
+        elif inside and s.startswith("["):
+            inside = False
+            out += held + [line]
+        elif not inside:
+            out.append(line)
+        elif not s or s.startswith("#"):
+            held.append(line)  # may belong to the next table
+        else:
+            held = []
+    return "".join(out + (held if inside else []))
+
+
+def main(argv):
+    a = {"t3": False, "mcp": False, "restart": False, "shell": None, "undo": False}
+    it = iter(argv)
+    for arg in it:
+        if arg in ("-h", "--help"):
+            say(USAGE)
+            return 0
+        if arg == "--shell":
+            a["shell"] = next(it, "")
+        elif arg.startswith("--") and arg[2:] in a:
+            a[arg[2:]] = True
+        else:
+            say(f"bloodfw-setup: unknown option '{arg}'. Nothing was changed.\n{USAGE}")
+            return 2
+    if a["undo"] and any(a[k] for k in a if k != "undo"):
+        say("bloodfw-setup: those options do not go together. Nothing was changed.")
+        return 2
+    try:
+        s = Setup()
+        s.preflight()
+        if not a["undo"]:
+            s.check_install(a)  # before anything at all is written
+        os.makedirs(s.state, mode=0o700, exist_ok=True)
+        with open(f"{s.state}/lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("another bloodfw-setup is running")
+            s = Setup()
+            if a["undo"]:
+                return s.undo()
+            s.install(a)
+        return 0
+    except Stop as e:
+        say(f"bloodfw-setup: {e}")
+        return 1
+    except OSError as e:
+        say(f"bloodfw-setup: {e}\nSetup stopped. Run it again to finish, or bloodfw-setup --undo to take it out.")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

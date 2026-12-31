@@ -1,0 +1,467 @@
+/// The Devices page: which agents may get into which of the user's Tailscale devices, over SSH.
+/// A list of devices, and one page per device where agents are ticked and then saved with a button.
+namespace fwgui
+
+pub const SSH_WARNING: str = "This lets the agent run commands on that device with your login, and Blood Firewall cannot see inside SSH."
+
+/// One row of the list: a device Tailscale lists, or one that only the rules file still names (`listed` false).
+pub struct Dev { pub key: str, pub d: fw.Device, pub listed: bool }
+
+/// A tick that differs from what is saved. Kept as the wish itself, so a change made elsewhere is never undone by accident.
+pub struct Pick { pub app: str, pub on: bool }
+
+/// The name `bloodfw allow-device` would write for this device.
+fn rule_name(d: fw.Device) -> str { if !d.dns_name.is_empty() && fw.parse_ip(d.dns_name).is_none() { d.dns_name.clone() } else { "" } }
+
+/// The addresses in the order the command line uses them: the one it writes comes first.
+fn rule_ips(d: fw.Device) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = [fw.primary_ip(d)]
+    for ip in d.ips { if !out.contains(ip) { out.push(ip) } }
+    out
+}
+
+/// What Tailscale lists, then the saved devices it does not list.
+pub fn dev_rows(p: fw.Policy, tail: [fw.Device]) -> Vec<Dev> {
+    let out: Vec<Dev> = []
+    for d in tail { out.push(Dev { key: if d.dns_name.is_empty() { fw.ip_text(fw.primary_ip(d)) } else { d.dns_name.clone() }, d: d.clone(), listed: true }) }
+    let known_to_tail = out.len()
+    for r in p.devices {
+        let listed = false
+        for i in 0..known_to_tail { if (!r.name.is_empty() && out[i].d.dns_name == r.name) || out[i].d.ips.contains(r.ip) { listed = true } }
+        if listed { continue }
+        let key = if r.name.is_empty() { fw.ip_text(r.ip) } else { r.name.clone() }
+        let found = for i in known_to_tail..out.len() { if out[i].key == key { if !out[i].d.ips.contains(r.ip) { out[i].d.ips.push(r.ip) }; break true } } else { false }
+        if found { continue }
+        let short = fw.short_device_name(r.name) ?? key.clone()
+        out.push(Dev { key: key.clone(), listed: false, d: fw.Device { display_name: short.clone(), short_name: short, dns_name: r.name.clone(), host_name: "", ips: [r.ip], online: false, is_self: false } })
+    }
+    out
+}
+
+pub fn dev_of(s: Gui, key: str) -> Option<u64> {
+    for i in 0..s.devs.len() { if s.devs[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// What the rules file says about one agent and one device.
+/// `saved`: a `device` line approves it. `open`: the gate would let it in. `old`: the address it was approved at, when that changed.
+/// `extra`: other lines that let it in, as written.
+pub struct Door { pub saved: bool, pub open: bool, pub off: bool, pub old: str, pub extra: Vec<str> }
+
+pub fn door(p: fw.Policy, text: str, d: fw.Device, app: str) -> Door {
+    let saved = false
+    let old = ""
+    for r in p.devices {
+        if r.app != app { continue }
+        let here = d.ips.contains(r.ip)
+        if here { saved = true }
+        else if !r.name.is_empty() && r.name == d.dns_name { saved = true; old = fw.ip_text(r.ip) }
+    }
+    // This computer: the gate refuses its addresses, so only mode Off or `local APP 22` (loopback) is left.
+    let names = if d.is_self { [] } else { fw.device_names(p, d) }
+    let ips: Vec<std.sys.IpAddr> = if d.is_self { [std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)] } else { d.ips.clone() }
+    let open = if d.is_self { fw.self_opened(p, app) } else { fw.can_reach_any(p, app, names, ips) }
+    let extra: Vec<str> = []
+    if open { for l in fw.lines_opening(text, app, names, ips) { if !l.starts_with("device") { extra.push(l.clone()) } } }
+    Door { saved, open, off: fw.mode_for(p, app) == .Off, old, extra }
+}
+
+/// Why an approved agent still cannot get in.
+fn shut_why(p: fw.Policy, app: str) -> str { if fw.mode_for(p, app) == .Offline { "its mode is Offline" } else { "a deny rule blocks it" } }
+
+pub fn door_text(p: fw.Policy, app: str, o: Door) -> str {
+    if o.open && o.off { "Gets in: its mode is Off" }
+    else if !o.old.is_empty() && !o.open { "Address changed, so it is closed" }
+    else if o.open && !o.saved { "Gets in through another rule" }
+    else if o.open && o.extra.len() > 0 { "May enter, also by another rule" }
+    else if o.open { "May enter" }
+    else if o.saved { "Approved, but ${shut_why(p, app)}" }
+    else { "No access" }
+}
+
+/// The agents that can get in today, for the list.
+pub fn who_enters(p: fw.Policy, d: fw.Device) -> str {
+    let a = fw.device_access(p, d)
+    let out: Vec<str> = []
+    for app in known() {
+        if a.approved.contains(app) { out.push(display_name(app)) }
+        else { for o in a.others { if o.starts_with("$app (") { out.push("${display_name(app)} (${if fw.mode_for(p, app) == .Off { "mode Off" } else { "other rule" }})") } } }
+    }
+    if d.is_self { return if out.len() == 0 { "This computer" } else { "This computer · ${std.text.join(out, ", ")}" } }
+    if out.len() == 0 { "No agent may enter" } else { std.text.join(out, ", ") }
+}
+
+/// The agents approved for this device at an address it no longer has.
+pub fn moved(p: fw.Policy, d: fw.Device) -> (Vec<str>, Vec<str>) {
+    let apps: Vec<str> = []
+    let olds: Vec<str> = []
+    if d.is_self { return (apps, olds) }
+    for r in p.devices {
+        if r.name.is_empty() || r.name != d.dns_name || d.ips.contains(r.ip) { continue }
+        let ip = fw.ip_text(r.ip)
+        if !apps.contains(r.app) { apps.push(r.app.clone()) }
+        if !olds.contains(ip) { olds.push(ip) }
+    }
+    (apps, olds)
+}
+
+fn names_text(apps: Vec<str>) -> str {
+    let out = ""
+    for i in 0..apps.len() {
+        if i > 0 { out.push(if i + 1 == apps.len() { " and " } else { ", " }) }
+        out.push(display_name(apps[i]))
+    }
+    out
+}
+
+pub fn ticked(s: Gui, app: str, saved: bool) -> bool {
+    for k in s.picks { if k.app == app { return k.on } }
+    saved
+}
+
+/// The wishes that really change something, in the order the agents are listed.
+pub fn changes(s: Gui, d: fw.Device) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for app in known() {
+        let saved = door(s.policy, "", d, app).saved
+        for k in s.picks { if k.app == app && k.on != saved { out.push(Pick { app: app.clone(), on: k.on }) } }
+    }
+    out
+}
+
+/// A tick can always be taken away. It can only be given to a device Tailscale lists. This computer has none.
+pub fn can_tick(s: Gui, dev: Dev, app: str) -> bool {
+    !dev.d.is_self && s.rules is .Good && !s.boxed && (dev.listed || door(s.policy, "", dev.d, app).saved)
+}
+
+/// The agents that have an old line for this device.
+fn saved_apps(s: Gui, d: fw.Device) -> Vec<str> {
+    let out: Vec<str> = []
+    for app in known() { if door(s.policy, "", d, app).saved { out.push(app.clone()) } }
+    out
+}
+
+/// The first agent that can be ticked, from row `at` on, downwards or upwards.
+fn first_agent(s: Gui, at: u64, up: bool) -> Option<ui.Id> {
+    let .Some(ix) = dev_of(s, s.dev) else { return .None }
+    let i = at
+    while i < known().len() {
+        if can_tick(s, s.devs[ix], known()[i]) { return .Some(agent_id(i)) }
+        if up { if i == 0 { break }; i -= 1 } else { i += 1 }
+    }
+    .None
+}
+
+/// Tick or untick one agent. Only changes what the user sees: nothing is written.
+fn tick(mut s: Gui, i: u64) {
+    let .Some(ix) = dev_of(s, s.dev) else { return }
+    if i >= known().len() || !can_tick(s, s.devs[ix], known()[i]) { return }
+    let app = known()[i].clone()
+    let on = ticked(s, app, door(s.policy, "", s.devs[ix].d, app).saved)
+    let kept: Vec<Pick> = []
+    for k in s.picks { if k.app != app { kept.push(Pick { app: k.app.clone(), on: k.on }) } }
+    kept.push(Pick { app, on: !on })
+    s.picks = kept
+    s.note = ""
+}
+
+// ---------- saving ----------
+
+/// The same edits `bloodfw allow-device` and `bloodfw remove-device` make, one after the other, in one write.
+pub fn save_picks(path: str, d: fw.Device, picks: Vec<Pick>) -> Saved needs { std.sys.Fs } {
+    let name = rule_name(d)
+    let names: Vec<str> = []
+    if !name.is_empty() { names.push(name.clone()) }
+    let ips = rule_ips(d)
+    for k in picks { if !fw.is_known_app(k.app) { return .UnknownApp } }
+    for k in picks { if k.on && d.is_self { return .Failed { changed: false } } }
+    edit_rules(path) { text =>
+        let next = text.clone()
+        for k in picks { next = if k.on { fw.add_device_rule(next, k.app, name, ips[0]).text } else { fw.remove_device_rules(next, k.app, names, ips).text } }
+        .Some(next)
+    }
+}
+
+/// What to say after a save, worked out from the file as it is now. True when something is still open that should not be.
+pub fn after_save(s: Gui, d: fw.Device, picks: Vec<Pick>) -> (str, bool) {
+    let label = d.display_name.clone()
+    let still = ""
+    let gave: Vec<str> = []
+    let took: Vec<str> = []
+    let shut = ""
+    for k in picks {
+        let name = display_name(k.app)
+        let o = door(s.policy, s.rules_text, d, k.app)
+        if k.on {
+            if o.open { gave.push(k.app.clone()) } else { shut.push(" $name is approved for $label but cannot get in yet: ${shut_why(s.policy, k.app)}.") }
+        } else if o.open {
+            still.push(if o.off { " But $name can still get into $label because its mode is Off. To close it, pick another mode for it on Home." }
+                else if o.extra.len() == 0 { " But $name can still get into $label through another rule in the rules file." }
+                else { " But $name can still get into $label because of '${std.text.join(o.extra, "' and '")}'. To close it, delete that from the rules file." })
+        } else { took.push(k.app.clone()) }
+    }
+    let out = "Saved."
+    if d.is_self {
+        out = "Removed the old rule."
+        took = []
+    }
+    if gave.len() > 0 { out.push(" ${names_text(gave)} may get into $label.") }
+    if took.len() > 0 { out.push(" ${names_text(took)} may no longer get into $label. A connection that is already open stays open.") }
+    out.push(still)
+    out.push(shut)
+    if gave.len() + took.len() > 0 { out.push(" ${follow(s.gate_up)}") }
+    (out, !still.is_empty())
+}
+
+fn save_and_say(mut g: Gui, d: fw.Device, picks: Vec<Pick>) needs { std.sys.Fs, std.sys.Clock } {
+    let result = save_picks(g.rules_path, d, picks)
+    reload(mut g)
+    if result is .Done || result is .Same {
+        let (text, open) = after_save(g, d, picks)
+        g.note = text
+        g.note_bad = open
+        g.picks = []
+        if !open { g.page = PAGE_DEVICES }
+    } else {
+        g.note = save_problem(result, g.rules_path)
+        g.note_bad = true
+    }
+}
+
+/// Save the ticks of the open device. Only this and `approve_moved` write.
+pub fn apply_picks(mut g: Gui) needs { std.sys.Fs, std.sys.Clock } {
+    if g.page != PAGE_DEVICE || g.boxed { return }
+    let .Some(ix) = dev_of(g, g.dev) else { return }
+    let d = g.devs[ix].d.clone()
+    let picks = changes(g, d)
+    if picks.len() == 0 { return }
+    for k in picks { if k.on && (!g.devs[ix].listed || d.is_self) { return } }
+    save_and_say(mut g, d, picks)
+}
+
+/// Take out this computer's old lines. The gate refuses them anyway.
+pub fn drop_self(mut g: Gui) needs { std.sys.Fs, std.sys.Clock } {
+    if g.page != PAGE_DEVICE || g.boxed { return }
+    let .Some(ix) = dev_of(g, g.dev) else { return }
+    let d = g.devs[ix].d.clone()
+    if !d.is_self { return }
+    let picks: Vec<Pick> = []
+    for app in saved_apps(g, d) { picks.push(Pick { app: app.clone(), on: false }) }
+    if picks.len() > 0 { save_and_say(mut g, d, picks) }
+}
+
+/// Approve the address a device has now, for the agents that were approved at its old one.
+pub fn approve_moved(mut g: Gui) needs { std.sys.Fs, std.sys.Clock } {
+    if g.page != PAGE_DEVICE || g.boxed { return }
+    let .Some(ix) = dev_of(g, g.dev) else { return }
+    if !g.devs[ix].listed { return }
+    let d = g.devs[ix].d.clone()
+    let picks: Vec<Pick> = []
+    for app in moved(g.policy, d).0 { picks.push(Pick { app: app.clone(), on: true }) }
+    if picks.len() > 0 { save_and_say(mut g, d, picks) }
+}
+
+// ---------- the question to Tailscale ----------
+
+/// Ask when the page opens and when the user presses Refresh. The answer arrives through `answered`.
+pub fn ask_devices(mut g: Gui) { if !g.boxed { g.ask = .Asking } }
+
+pub fn answered(mut g: Gui, move a: Answer) {
+    g.ask = a.ask
+    g.tail = std.mem.take(mut a.devices)
+    g.tail_ok = a.ask == .Ready
+    g.devs = dev_rows(g.policy, g.tail.view_of())
+}
+
+/// Headline and next step when there is no list. Empty while there is nothing wrong.
+pub fn ask_problem(a: Ask) -> (str, str) {
+    match a {
+        .NotInstalled => ("Tailscale is not installed", "Next: install Tailscale, or make sure the tailscale command can be found. Then press Refresh."),
+        .NotRunning => ("Tailscale is not running", "Next: start Tailscale and sign in. Then press Refresh."),
+        .TooSlow => ("Tailscale did not answer in time", "Next: wait a moment, then press Refresh."),
+        .BadOutput => ("Tailscale gave an answer that cannot be read", "Next: press Refresh. If it keeps happening, update Tailscale."),
+        _ => ("", ""),
+    }
+}
+
+pub fn rules_problem(r: Rules, path: str) -> str {
+    let next = match r {
+        .Missing => "The rules file is missing. Next: put it back: $path"
+        .Unreadable => "The rules file cannot be read. Next: make it readable: $path"
+        .Broken { line } => if line > 0 { "Line $line of the rules file has a mistake. Next: fix it in $path" } else { "The rules file is empty or has no deny rules. Next: fix $path" }
+        .Good => ""
+    }
+    "$next"
+}
+
+// ---------- views ----------
+
+fn devs_id(key: str) -> ui.Id { content_id().child("devs").child("dev-$key") }
+fn agent_id(i: u64) -> ui.Id { content_id().child("agents").index(i) }
+
+fn state_word(s: Gui, dev: Dev) -> (str, bool) {
+    if dev.listed { if dev.d.online { ("Online", true) } else { ("Offline", false) } }
+    else if s.tail_ok { ("Not in Tailscale", false) } else { ("Not checked", false) }
+}
+
+/// A filled or empty dot. The word next to it says the same.
+fn dot(mut v: ui.View<Msg>, p: Pal, on: bool) {
+    let st = v.style(ui.Style { corners: .Circle, border_w: 1.5, border: .Some(if on { p.ok } else { p.control }), bg: .Some(if on { p.ok } else { p.surface }), ..ui.Style.plain() })
+    v.row("dot", ui.Box { style: st, w: .Fixed(9.0), h: .Fixed(9.0) }) { mut v => v.decorative() }
+}
+
+fn dev_row(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, ix: u64, from: u64, end: u64) {
+    let dev = s.devs[ix]
+    let st = v.style(row_style(p, v.scope_id().child("dev-${dev.key}")))
+    let (word, on) = state_word(s, dev)
+    v.row("dev-${dev.key}", ui.Box { style: st, gap: 12.0, align: .Center, min_h: 52.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+        v.on_click(Msg.OpenDev { ix })
+        if ix > from { v.on_key(.Up, ui.Mods {}, Msg.FocusDev { ix: ix - 1 }) }
+        if ix + 1 < end { v.on_key(.Down, ui.Mods {}, Msg.FocusDev { ix: ix + 1 }) }
+        v.col("n", ui.Box { gap: 2.0 }) { mut v =>
+            host_text(mut v, "a", Named { pre: "", host: dev.d.display_name.clone(), post: "" }, 14.0, BOLD, p.text, f.room - (if f.narrow { 215.0 } else { 230.0 }))
+            let (gone, _) = moved(s.policy, dev.d)
+            let who = if s.rules is .Good { who_enters(s.policy, dev.d) } else { "Agents: unknown" }
+            if gone.len() > 0 && s.rules is .Good { say(mut v, "c", "${fw.ip_text(fw.primary_ip(dev.d))} · ! Address changed", 12.5, REG, p.warn) }
+            else { sub(mut v, p, "c", "${fw.ip_text(fw.primary_ip(dev.d))} · $who") }
+        }
+        dot(mut v, p, on)
+        sub(mut v, p, "w", word)
+        say(mut v, "go", "Choose ›", 12.5, REG, p.link)
+    }
+}
+
+fn boxed_notice(mut v: ui.View<Msg>, p: Pal) {
+    notice(mut v, p, "boxed", .Warn, "Devices are chosen outside the box", "This window was started inside the Blood Firewall box, where an agent could press the buttons. Next: open Blood Firewall from your own desktop to choose devices.")
+}
+
+fn devices_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        title(mut v, p, "t", "Devices")
+        v.spacer("sp", .Fill, .Hug)
+        if !s.boxed { if s.ask is .Asking { button(mut v, p, "wait", "Asking Tailscale…", .Dead, Msg.Refresh) } else { button(mut v, p, "refresh", "Refresh", .Plain, Msg.Refresh) } }
+    }
+    if s.boxed { boxed_notice(mut v, p); return }
+    sub(mut v, p, "about", "Your Tailscale devices, and the agents that may get into them over SSH. Open one to choose.")
+    let (head, next) = ask_problem(s.ask)
+    if !head.is_empty() { notice(mut v, p, "ask", .Warn, head, next) }
+    if !(s.rules is .Good) { notice(mut v, p, "bad", .Warn, "Access cannot be shown or changed", rules_problem(s.rules, s.rules_path)) }
+    else if stopped(s) { notice(mut v, p, "stop", .Warn, "The firewall is stopped", "Agents started through it have no way out. Changes start when it runs again.") }
+    let n = s.devs.len()
+    if n == 0 {
+        if !head.is_empty() { return }
+        group(mut v, p, "none") { mut v =>
+            v.col("e", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(20.0, 24.0) }) { mut v =>
+                say(mut v, "h", if s.ask is .Ready { "No devices yet" } else { "Asking Tailscale…" }, 15.0, BOLD, p.text)
+                sub(mut v, p, "s", if s.ask is .Ready { "Add a device to your Tailscale network, then press Refresh." } else { "This takes a moment." })
+            }
+        }
+        return
+    }
+    let from = start_of(s, f)
+    let end = if from + page_size(s, f) < n { from + page_size(s, f) } else { n }
+    group(mut v, p, "devs") { mut v => for i in from..end { dev_row(s, mut v, p, f, i, from, end) } }
+    pager(s, mut v, p, f, "Previous devices", "More devices")
+}
+
+fn agent_row(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, dev: Dev, i: u64) {
+    let app = known()[i].clone()
+    let good = s.rules is .Good
+    let live = can_tick(s, dev, app)
+    let o = door(s.policy, s.rules_text, dev.d, app)
+    let on = good && ticked(s, app, o.saved)
+    let st = v.style(if live { row_style(p, v.scope_id().index(i)) } else { ui.Style { radius: 6.0, ..ui.Style.plain() } })
+    v.row_ix(i, ui.Box { style: st, gap: 12.0, align: .Center, min_h: if f.short { 35.0 } else { 47.0 }, pad: ui.Insets.xy(10.0, if f.short { 3.0 } else { 6.0 }) }) { mut v =>
+        if live {
+            v.on_click(Msg.Tick1 { ix: i })
+            v.describe(if on { ui.CHECKED } else { 0 }, "")
+            if i > 0 { v.on_key(.Up, ui.Mods {}, Msg.FocusAgent { ix: i - 1, up: true }) }
+            v.on_key(.Down, ui.Mods {}, Msg.FocusAgent { ix: i + 1, up: false })
+        }
+        let edge = if !live { p.line } else if on { p.text } else { p.control }
+        let square = v.style(ui.Style { radius: 4.0, border_w: 1.5, border: .Some(edge), bg: .Some(if on && live { p.text } else { p.surface }), ..ui.Style.plain() })
+        v.row("box", ui.Box { style: square, w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if on { mark(mut v, "m", TICK, 11.0, if live { p.bg } else { p.dim }) }
+        }
+        app_icon(s, mut v, "av", app, 24.0)
+        say(mut v, "a", display_name(app), 14.0, BOLD, if live || o.open { p.text } else { p.dim })
+        v.spacer("sp", .Fill, .Hug)
+        let text = if !good { "? Unknown" } else if on != o.saved { if on { "Will be let in" } else { "Will be removed" } } else { door_text(s.policy, app, o) }
+        let warn = good && on == o.saved && ((o.open && (o.off || o.extra.len() > 0)) || !o.old.is_empty())
+        say(mut v, "d", text, 12.5, if on != o.saved && good { BOLD } else { REG }, if warn { p.warn } else if on != o.saved && good { p.text } else { p.dim })
+    }
+}
+
+/// This computer's page: why it cannot be chosen, and a way to take old lines out. No ticks.
+fn self_page(s: Gui, mut v: ui.View<Msg>, p: Pal, dev: Dev) {
+    notice(mut v, p, "self", .Warn, "This computer", "It cannot be chosen: an agent that can SSH into the computer it runs on gets a shell outside the box. The firewall always refuses it in Shield and Strict.")
+    if !(s.rules is .Good) { return }
+    let old = saved_apps(s, dev.d)
+    if old.len() > 0 {
+        sub(mut v, p, "old", "An old rule for this computer lets ${names_text(old)} in on paper, but the firewall refuses it.")
+        button(mut v, p, "drop", "Remove the old rule", .Primary, Msg.DropSelf)
+    }
+    let shown: u64 = 0
+    for app in known() {
+        let o = door(s.policy, s.rules_text, dev.d, app)
+        if !o.open { continue }
+        shown += 1
+        if o.off { sub(mut v, p, "x$shown", "${display_name(app)} can get in anyway, because its mode is Off. To close it, pick another mode for it on Home.") }
+        else { sub(mut v, p, "x$shown", "${display_name(app)} can get in anyway, because of '${std.text.join(o.extra, "' and '")}'. To close it, delete that from the rules file.") }
+    }
+}
+
+fn save_label(picks: Vec<Pick>) -> str {
+    let gave: Vec<str> = []
+    let took: Vec<str> = []
+    for k in picks { if k.on { gave.push(k.app.clone()) } else { took.push(k.app.clone()) } }
+    if gave.len() > 0 && took.len() > 0 { "Save ${picks.len()} changes" }
+    else if gave.len() == 1 { "Let ${display_name(gave[0])} in" } else if gave.len() > 1 { "Let ${gave.len()} agents in" }
+    else if took.len() == 1 { "Remove ${display_name(took[0])}" } else { "Remove ${took.len()} agents" }
+}
+
+fn device_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    let at = dev_of(s, s.dev)
+    v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        button(mut v, p, "back", "‹ Devices", .Plain, Msg.Back)
+        host_text(mut v, "n", Named { pre: "", host: if at is .Some(i) { s.devs[i].d.display_name.clone() } else { "Device" }, post: "" }, 22.0, BOLD, p.text, f.room - 115.0)
+    }
+    if s.boxed { boxed_notice(mut v, p); return }
+    let .Some(ix) = at else { notice(mut v, p, "gone", .Warn, "This device is no longer listed", "Tailscale does not list it and no rule names it."); return }
+    let dev = s.devs[ix]
+    let ip = fw.ip_text(fw.primary_ip(dev.d))
+    let (word, _) = state_word(s, dev)
+    sub(mut v, p, "id", if dev.d.dns_name.is_empty() { "$ip · $word" } else { "${dev.d.dns_name} · $ip · $word" })
+    if !(s.rules is .Good) { notice(mut v, p, "bad", .Warn, "Access cannot be shown or changed", rules_problem(s.rules, s.rules_path)) }
+    if dev.d.is_self { self_page(s, mut v, p, dev); return }
+    let picks = changes(s, dev.d)
+    let (gone, olds) = moved(s.policy, dev.d)
+    if dev.listed && gone.len() > 0 && picks.len() == 0 {
+        notice(mut v, p, "moved", .Warn, "Address changed", "${names_text(gone)}: approved at ${std.text.join(olds, ", ")}. Tailscale now says $ip. Approve it only if you know why it changed. $SSH_WARNING")
+        button(mut v, p, "approve", "Approve $ip", .Primary, Msg.ApproveMoved)
+    }
+    say(mut v, "q", "Which agents may get in?", 15.0, BOLD, p.text)
+    group(mut v, p, "agents") { mut v => for i in 0..known().len() { agent_row(s, mut v, p, f, dev, i) } }
+    let giving = false
+    for k in picks { if k.on { giving = true } }
+    if giving { notice(mut v, p, "warn", .Bad, "Before you let an agent in", SSH_WARNING) }
+    if picks.len() > 0 {
+        v.row("act", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            button(mut v, p, "save", save_label(picks), if giving { .Danger } else { .Primary }, Msg.SavePicks)
+            button(mut v, p, "undo", "Undo", .Plain, Msg.UndoPicks)
+        }
+        return
+    }
+    if !(s.rules is .Good) { return }
+    if !dev.listed { sub(mut v, p, "old", if s.tail_ok { "Tailscale no longer lists this device. You can take access away, but not give it." } else { "Tailscale has not confirmed this device. You can take access away, but not give it." }) }
+    let shown: u64 = 0
+    for app in known() {
+        let o = door(s.policy, s.rules_text, dev.d, app)
+        if !o.open || (!o.off && o.extra.len() == 0) { continue }
+        shown += 1
+        if o.off { sub(mut v, p, "x$shown", "${display_name(app)} gets into every device because its mode is Off. To close it, pick another mode for it on Home.") }
+        else { sub(mut v, p, "x$shown", "${display_name(app)}${if o.saved { " also" } else { "" }} gets in because of '${std.text.join(o.extra, "' and '")}'. To close it, delete that from the rules file.") }
+    }
+    if shown == 0 && dev.listed && gone.len() == 0 { sub(mut v, p, "tip", "Tick an agent, then save. Access is for SSH only, at this address.") }
+}

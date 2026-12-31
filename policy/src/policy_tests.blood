@@ -1,0 +1,687 @@
+namespace fw
+
+fn sample() -> Policy {
+    parse_rules("""
+mode * strict
+# model APIs
+allow claude api.anthropic.com
+allow * *.openai.com
+# telemetry
+deny * *.datadoghq.com
+deny * statsig.anthropic.com
+deny cursor *.openai.com
+""") ?? Policy.empty()
+}
+
+test "model api allowed for its app" { assert decide(sample(), "claude", "api.anthropic.com") == Verdict.Allow }
+test "same host, other app, denied" { assert decide(sample(), "codex", "api.anthropic.com") == Verdict.Deny }
+test "unknown host denied by default" { assert decide(sample(), "claude", "example.com") == Verdict.Deny }
+test "telemetry suffix denied" {
+    assert decide(sample(), "claude", "http-intake.logs.us5.datadoghq.com") == Verdict.Deny
+    assert decide(sample(), "claude", "datadoghq.com") == Verdict.Deny
+}
+test "deny wins over allow" {
+    assert decide(sample(), "codex", "api.openai.com") == Verdict.Allow
+    assert decide(sample(), "cursor", "api.openai.com") == Verdict.Deny
+}
+test "label boundary: lookalike host is not a subdomain" { assert decide(sample(), "codex", "evilopenai.com") == Verdict.Deny }
+test "case and trailing dot are normalized" { assert decide(sample(), "claude", "API.Anthropic.COM.") == Verdict.Allow }
+test "junk hosts are denied" {
+    assert decide(sample(), "claude", "") == Verdict.Deny
+    assert decide(sample(), "claude", "api..anthropic.com") == Verdict.Deny
+    assert decide(sample(), "claude", "api.anthropic.com\u{0}x") == Verdict.Deny
+    assert decide(sample(), "claude", "api anthropic.com") == Verdict.Deny
+}
+fn parse_err(s: str) -> Option<BadRule> { (try parse_rules(s)).err() }
+
+test "a bad rules file fails as a whole" {
+    assert parse_err("no-blocklist\nallow claude api.anthropic.com\nallow claude") == .Some(BadRule { line: 3, kind: .Syntax })
+    assert parse_err("no-blocklist\npermit claude api.anthropic.com") == .Some(BadRule { line: 2, kind: .Syntax })
+}
+test "reload keeps old rules when the new file is bad" {
+    let p = reload(sample(), "deny * *.anthropic.com\nnonsense")
+    assert decide(p, "claude", "api.anthropic.com") == Verdict.Allow
+    let q = reload(sample(), "deny * *.anthropic.com")
+    assert decide(q, "claude", "api.anthropic.com") == Verdict.Deny
+}
+
+// ---------- property tests: random rule sets and hosts ----------
+
+fn pick_label(mut t: std.Tape) -> str {
+    let names = ["a", "api", "anthropic", "com", "datadoghq", "x-y", "logs", "openai", "B"]
+    names[t.pick(names.len())].clone()
+}
+
+fn pick_host(mut t: std.Tape) -> str {
+    let s = pick_label(mut t)
+    let k = t.pick(3)
+    for _ in 0..k { s.push("."); s.push(pick_label(mut t)) }
+    s
+}
+
+fn pick_policy(mut t: std.Tape) -> Policy {
+    let rules: Vec<Rule> = []
+    let n = t.pick(5)
+    for _ in 0..n {
+        let allow = t.bool()
+        let app = if t.bool() { "*" } else { "claude" }
+        let h = normalize_host(pick_host(mut t)) ?? "invalid"
+        let host = if t.bool() { let w = "*."; w.push(h); w } else { h }
+        rules.push(Rule { allow, app, host, port: 0 })
+    }
+    let modes: Vec<AppMode> = []
+    if t.bool() { modes.push(AppMode { app: "claude", mode: pick_mode(mut t) }) }
+    Policy { rules, modes, default_mode: pick_mode(mut t), locals: [], ssh_rules: [], pinned_allows: [], devices: [], no_blocklist: false }
+}
+
+fn pick_mode(mut t: std.Tape) -> Mode {
+    match t.pick(4) { 0 => .Shield, 1 => .Strict, 2 => .Offline, _ => .Off }
+}
+
+
+/// Independent reference: count matches first, then decide.
+fn reference(p: Policy, app: str, host: str) -> Verdict {
+    let mode = p.default_mode
+    for am in p.modes { if am.app == app { mode = am.mode } }
+    match mode {
+        .Offline => return .Deny
+        .Off => return .Allow
+        _ => {}
+    }
+    let .Some(h) = normalize_host(host) else { return .Deny }
+    let allows: u64 = 0
+    let denies: u64 = 0
+    for r in p.rules {
+        let hit = (r.app == "*" || r.app == app) && host_matches(r.host, h)
+        if hit && r.allow { allows += 1 }
+        if hit && !r.allow { denies += 1 }
+    }
+    if denies > 0 { .Deny } else if allows > 0 || mode == .Shield { .Allow } else { .Deny }
+}
+
+test "decide agrees with the reference on random policies" {
+    verify.property(.{ seed: 7, trials: 2000, name: "decide-vs-reference" }) { mut t =>
+        let p = pick_policy(mut t)
+        let host = pick_host(mut t)
+        let app = if t.bool() { "claude" } else { "cursor" }
+        decide(p, app, host) == reference(p, app, host)
+    }
+}
+
+test "adding a matching deny rule always gives Deny" {
+    verify.property(.{ seed: 11, trials: 2000, name: "deny-wins" }) { mut t =>
+        let p = pick_policy(mut t)
+        p.default_mode = if t.bool() { Mode.Shield } else { Mode.Strict }
+        p.modes.clear()
+        let host = pick_host(mut t)
+        let ok = match normalize_host(host) {
+            .Some(h) => {
+                p.rules.push(Rule { allow: false, app: "*", host: h, port: 0 })
+                decide(p, "claude", host) == Verdict.Deny
+            }
+            .None => decide(p, "claude", host) == Verdict.Deny
+        }
+        ok
+    }
+}
+
+test "random bytes never crash the host checker" {
+    verify.property(.{ seed: 3, trials: 3000, name: "normalize-fuzz" }) { mut t =>
+        let b = std.bytes.Bytes.new()
+        let n = t.pick(70)
+        for _ in 0..n { b.push_byte((t.pick(127) + 1).to_u8()) }
+        let s = b.to_str() ?? ""
+        let v = decide(sample(), "claude", s)
+        v == Verdict.Allow || v == Verdict.Deny
+    }
+}
+
+// ---------- model check: the running gate ----------
+// Gate can crash and restart, and rules can be reloaded while connections arrive.
+// Safety: a telemetry connection never gets through.
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RuleState { Old, Loading, New }
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Conn { Idle, Telemetry, Api }
+@derive(Copy, Eq, Ord, Hash)
+pub struct G { up: bool, rules: RuleState, pending: Conn, leaked: bool, served: bool }
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Act { Crash, Restart, BeginReload, FinishReload, ConnectTelemetry, ConnectApi, Decide }
+@derive(Copy)
+pub struct Daemon { fail_open: bool, atomic_reload: bool }
+
+impl verify.Model<G, Act> for Daemon {
+    fn init(m: Self, mut out: Vec<G>) { out.push(G { up: true, rules: .Old, pending: .Idle, leaked: false, served: false }) }
+    fn actions(m: Self, s: G, mut out: Vec<Act>) {
+        if s.up { out.push(.Crash) } else { out.push(.Restart) }
+        if s.up && s.rules != .Loading { out.push(.BeginReload) }
+        if s.up && s.rules == .Loading { out.push(.FinishReload) }
+        if s.pending == .Idle { out.push(.ConnectTelemetry); out.push(.ConnectApi) } else { out.push(.Decide) }
+    }
+    fn step(m: Self, s: G, a: Act) -> Option<G> {
+        match a {
+            .Crash => .Some(G { up: false, ..s })
+            .Restart => .Some(G { up: true, ..s })  // a restart reads whatever rules file is on disk
+            .BeginReload => .Some(G { rules: .Loading, ..s })
+            .FinishReload => .Some(G { rules: .New, ..s })
+            .ConnectTelemetry => .Some(G { pending: .Telemetry, ..s })
+            .ConnectApi => .Some(G { pending: .Api, ..s })
+            .Decide => {
+                // Does the connection pass?
+                let passes = if !s.up {
+                    m.fail_open
+                } else if s.rules == .Loading && !m.atomic_reload {
+                    true  // half-loaded rules: denies not in yet
+                } else {
+                    s.pending == .Api  // real rules: api allowed, telemetry denied
+                }
+                let leak = s.leaked || (passes && s.pending == .Telemetry)
+                let served = s.served || (passes && s.pending == .Api)
+                .Some(G { pending: .Idle, leaked: leak, served, ..s })
+            }
+        }
+    }
+    fn check(m: Self, s: G, mut broken: Vec<verify.FailureId>) {
+        if s.leaked { broken.push(verify.FailureId.invariant("gate", .Custom("telemetry-leaked"))) }
+    }
+}
+impl verify.Named<Act> for Daemon { fn action_name(_m: Self, a: Act) -> str { std.text.show(a) } }
+
+fn trace_of(p: verify.Proof<Act>) -> str {
+    match p {
+        .Violated { witness, .. } => match witness {
+            .Trace { steps, .. } => { let names = [std.text.show(x) for x in steps]; std.text.join(names, " > ") }
+            _ => "no-trace"
+        }
+        _ => "not-violated"
+    }
+}
+
+test "fail-closed gate with atomic reload: telemetry never leaks, in every state" {
+    let r = verify.spec<Daemon, G, Act>(Daemon { fail_open: false, atomic_reload: true }).try_explore(.{ name: "gate" })
+    r.verdict.assert_proved()
+}
+test "fail-open gate leaks: shortest attack is crash then connect" {
+    let r = verify.spec<Daemon, G, Act>(Daemon { fail_open: true, atomic_reload: true }).try_explore(.{ name: "gate" })
+    assert trace_of(r.verdict) == "Act.Crash > Act.ConnectTelemetry > Act.Decide"
+}
+test "non-atomic reload leaks: shortest attack is reload then connect" {
+    let r = verify.spec<Daemon, G, Act>(Daemon { fail_open: false, atomic_reload: false }).try_explore(.{ name: "gate" })
+    assert trace_of(r.verdict) == "Act.BeginReload > Act.ConnectTelemetry > Act.Decide"
+}
+
+test "host checker refuses malformed names directly" {
+    assert normalize_host("api..anthropic.com").is_none()
+    assert normalize_host(".anthropic.com").is_none()
+    assert normalize_host("anthropic.com..").is_none()
+    assert normalize_host("a_b.com").is_none()
+    assert normalize_host(rep("x", 64)).is_none()
+    assert normalize_host(rep("x", 63)).is_some()
+    // even a broad allow cannot let a malformed name through
+    let p = parse_rules("no-blocklist\nallow * *.anthropic.com") ?? Policy.empty()
+    assert decide(p, "claude", "api..anthropic.com") == Verdict.Deny
+}
+
+fn rep(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+// ---------- modes ----------
+
+fn modes_policy() -> Policy {
+    parse_rules("""
+deny * *.datadoghq.com
+deny * metrics.cursor.sh
+allow claude api.anthropic.com
+mode claude shield
+mode codex strict
+mode grok offline
+mode cursor off
+""") ?? Policy.empty()
+}
+
+test "shield: internet works, telemetry blocked" {
+    assert decide(modes_policy(), "claude", "docs.python.org") == Verdict.Allow
+    assert decide(modes_policy(), "claude", "api.anthropic.com") == Verdict.Allow
+    assert decide(modes_policy(), "claude", "http-intake.logs.us5.datadoghq.com") == Verdict.Deny
+}
+test "strict: only allowed hosts" {
+    assert decide(modes_policy(), "codex", "docs.python.org") == Verdict.Deny
+    assert decide(modes_policy(), "codex", "http-intake.logs.us5.datadoghq.com") == Verdict.Deny
+}
+test "offline: nothing" { assert decide(modes_policy(), "grok", "api.anthropic.com") == Verdict.Deny }
+test "off: firewall off for that app" { assert decide(modes_policy(), "cursor", "metrics.cursor.sh") == Verdict.Allow }
+test "unlisted app gets shield by default" {
+    assert decide(modes_policy(), "gemini", "docs.python.org") == Verdict.Allow
+    assert decide(modes_policy(), "gemini", "datadoghq.com") == Verdict.Deny
+}
+test "bad mode name fails the file" {
+    assert parse_err("no-blocklist\nmode claude turbo") == .Some(BadRule { line: 2, kind: .Syntax })
+}
+
+test "set_mode replaces or adds one line and keeps the rest" {
+    let t = "no-blocklist\nmode * shield\nallow claude api.anthropic.com\nmode codex strict\n"
+    let a = set_mode(t, "codex", Mode.Offline)
+    assert a == "no-blocklist\nmode * shield\nallow claude api.anthropic.com\nmode codex offline\n"
+    let b = set_mode(t, "grok", Mode.Strict)
+    assert b == "no-blocklist\nmode * shield\nallow claude api.anthropic.com\nmode codex strict\nmode grok strict\n"
+    let p = parse_rules(b) ?? Policy.empty()
+    assert mode_for(p, "grok") == Mode.Strict
+    assert mode_for(p, "claude") == Mode.Shield
+}
+
+test "private hosts are closed in shield unless a local or allow rule opens them" {
+    let p = parse_rules("no-blocklist\nmode * shield\nlocal claude 3773\nallow * 192.168.1.50\n") ?? Policy.empty()
+    assert decide_port(p, "claude", "127.0.0.1", 3773) == Verdict.Allow
+    assert decide_port(p, "claude", "127.0.0.1", 2375) == Verdict.Deny
+    assert decide_port(p, "codex", "127.0.0.1", 3773) == Verdict.Deny
+    assert decide_port(p, "claude", "localhost", 11434) == Verdict.Deny
+    assert decide_port(p, "claude", "10.0.0.5", 443) == Verdict.Deny
+    assert decide_port(p, "claude", "192.168.1.50", 1234) == Verdict.Allow
+    assert decide_port(p, "claude", "api.anthropic.com", 443) == Verdict.Allow
+    // A bare public address is closed until a rule names it and its port.
+    assert decide_port(p, "claude", "8.8.8.8", 443) == Verdict.Deny
+    let q = parse_rules("no-blocklist\nmode * shield\nallow claude 8.8.8.8 443\nallow claude 1.1.1.1\n")?
+    assert decide_port(q, "claude", "8.8.8.8", 443) == Verdict.Allow
+    assert decide_port(q, "claude", "8.8.8.8", 80) == Verdict.Deny
+    assert decide_port(q, "codex", "8.8.8.8", 443) == Verdict.Deny
+    assert decide_port(q, "claude", "1.1.1.1", 443) == Verdict.Deny
+}
+test "offline beats local rules" {
+    let p = parse_rules("no-blocklist\nmode claude offline\nlocal claude 3773\n") ?? Policy.empty()
+    assert decide_port(p, "claude", "127.0.0.1", 3773) == Verdict.Deny
+}
+test "bad local lines reject the file" {
+    assert parse_err("no-blocklist\nlocal claude notaport\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nlocal claude 70000\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nlocal claude 0\n") == .Some(BadRule { line: 2, kind: .Syntax })
+}
+
+
+// ---------- conformance: the real reload + decide path against the model ----------
+// The SUT is the gate's real decision path: it re-reads the rules file from disk and calls
+// fw.reload then fw.decide_port, exactly as the gate's maybe_reload + Head phase do.
+// BeginReload/FinishReload are a writer saving a new rules file in two steps:
+//   atomic writer (what bloodfw and the window now do): write a temp file, then rename over the rules.
+//   in-place writer (plain overwrite): the gate can see a cut-off file in between.
+
+pub fn old_rules() -> str { "mode * shield\nallow claude api.example.com\ndeny * other.example.com\ndeny * telemetry.example.com\n" }
+pub fn new_rules() -> str { "mode * shield\nmode codex strict\nallow claude api.example.com\ndeny * other.example.com\ndeny * telemetry.example.com\n" }
+pub fn torn_rules() -> str { "mode * shield\nmode codex strict\nallow claude api.example.com\ndeny * other.example.com\n" }
+
+pub struct RealGate {
+    disk: str, staged: Option<str>, atomic: bool, policy: Policy, up: bool, pending: Conn, leaked: bool, served: bool,
+}
+
+// The rules file is held in memory (an impl method cannot touch the filesystem); the code under test is the
+// gate's own reload + decide (fw.reload, fw.decide_port), run on whatever the file holds at each step.
+impl verify.Sut<G, Act> for RealGate {
+    fn reset(mut g: Self) {
+        g.disk = old_rules()
+        g.staged = .None
+        g.policy = parse_rules(old_rules()) ?? Policy.empty()
+        g.up = true
+        g.pending = .Idle
+        g.leaked = false
+        g.served = false
+    }
+    fn apply(mut g: Self, a: Act) fails { verify.Refused } {
+        match a {
+            .Crash => g.up = false,
+            .Restart => {
+                // the gate refuses to start on a bad file (exit 2), so it only ever starts on a file that parses
+                g.policy = parse_rules(g.disk) ?? g.policy.clone()
+                g.up = true
+            }
+            .BeginReload => { if g.atomic { g.staged = .Some(new_rules()) } else { g.disk = torn_rules() } }
+            .FinishReload => {
+                if g.atomic { if g.staged is .Some(_) { g.disk = new_rules() }; g.staged = .None } else { g.disk = new_rules() }
+            }
+            .ConnectTelemetry => g.pending = .Telemetry,
+            .ConnectApi => g.pending = .Api,
+            .Decide => {
+                let passes = if !g.up { false } else {
+                    g.policy = reload(g.policy.clone(), g.disk)
+                    let host = if g.pending == .Telemetry { "telemetry.example.com" } else { "api.example.com" }
+                    decide_port(g.policy, "claude", host, 443) == .Allow
+                }
+                if passes && g.pending == .Telemetry { g.leaked = true }
+                if passes && g.pending == .Api { g.served = true }
+                g.pending = .Idle
+            }
+        }
+    }
+    fn observe(g: Self) -> G {
+        let staged = g.staged is .Some(_)
+        let rules = if staged || g.disk == torn_rules() { RuleState.Loading } else if g.disk == new_rules() { RuleState.New } else { RuleState.Old }
+        G { up: g.up, rules, pending: g.pending, leaked: g.leaked, served: g.served }
+    }
+}
+
+fn real_gate(atomic: bool) -> RealGate {
+    RealGate { disk: old_rules(), staged: .None, atomic, policy: Policy.empty(), up: true, pending: .Idle, leaked: false, served: false }
+}
+
+test "conformance: the real reload path matches the proven gate model (atomic rules writes)" {
+    let sp = verify.spec<Daemon, G, Act>(Daemon { fail_open: false, atomic_reload: true })
+    let space = sp.explore(.{ name: "gate" })
+    let sut = real_gate(true)
+    sp.conform(space, mut sut, .{ name: "gate-conform" })
+}
+
+test "conformance catches in-place rules writes: a cut-off file leaks telemetry" {
+    let sp = verify.spec<Daemon, G, Act>(Daemon { fail_open: false, atomic_reload: true })
+    let space = sp.explore(.{ name: "gate" })
+    let sut = real_gate(false)
+    let p = sp.try_conform(space, mut sut, .{ name: "gate-conform-inplace" })
+    assert p is .Violated { .. }
+}
+
+// ---------- step 4: address classifier, rule order, new forms, no-blocklist ----------
+
+test "ipv4 non-canonical loopback and zero spellings are classified private" {
+    let p = parse_rules("no-blocklist\nmode * shield\nlocal claude 3773\n") ?? Policy.empty()
+    for h in ["127.1", "2130706433", "127.0.1", "0x7f000001", "0177.0.0.1", "0"] {
+        assert is_private_host(h)
+        assert decide_port(p, "claude", h, 4443) == Verdict.Deny
+        assert decide_port(p, "claude", h, 3773) == Verdict.Deny
+    }
+}
+
+test "ipv4 private range edges and public neighbors" {
+    let priv_ips = [
+        "0.0.0.0", "0.255.255.255",
+        "10.0.0.0", "10.255.255.255",
+        "100.64.0.0", "100.127.255.255",
+        "127.0.0.0", "127.255.255.255",
+        "169.254.0.0", "169.254.255.255",
+        "172.16.0.0", "172.31.255.255",
+        "192.168.0.0", "192.168.255.255",
+        "224.0.0.0", "239.255.255.255",
+        "240.0.0.0", "255.255.255.255",
+    ]
+    for ip in priv_ips { assert is_private_host(ip) }
+    let pub_ips = [
+        "1.0.0.0",
+        "9.255.255.255", "11.0.0.0",
+        "100.63.255.255", "100.128.0.0",
+        "126.255.255.255", "128.0.0.0",
+        "169.253.255.255", "169.255.0.0",
+        "172.15.255.255", "172.32.0.0",
+        "192.167.255.255", "192.169.0.0",
+        "223.255.255.255",
+        "8.8.8.8", "45.10.10.1",
+    ]
+    for ip in pub_ips { assert !is_private_host(ip) }
+}
+
+test "ipv6 private ranges, mapped ipv4, and public ipv6 edges" {
+    let priv_v6 = [
+        "::", "::1", "0:0:0:0:0:0:0:1",
+        "fe80::", "fe80::1", "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "fc00::", "fc00::1", "fd00::1", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "ff00::", "ff02::1", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "::ffff:0.0.0.0", "::ffff:10.0.0.1", "::ffff:100.64.0.1",
+        "::ffff:127.0.0.1", "::ffff:169.254.1.1", "::ffff:172.16.0.1",
+        "::ffff:192.168.1.1", "::ffff:224.0.0.1", "::ffff:240.0.0.1",
+        "::ffff:7f00:1",
+    ]
+    for ip in priv_v6 { assert is_private_host(ip) }
+    let pub_v6 = [
+        "2606:4700:4700::1111", "2001:4860:4860::8888",
+        "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        "::ffff:8.8.8.8", "::ffff:45.10.10.1",
+    ]
+    for ip in pub_v6 { assert !is_private_host(ip) }
+}
+
+test "deny beats local and allow in shield and strict regardless of order" {
+    let a = parse_rules("mode * shield\nlocal claude 3773\ndeny claude localhost\ndeny claude 127.0.0.1\nallow claude 10.9.9.9 4443\ndeny * 10.9.9.9\n")?
+    assert decide_port(a, "claude", "localhost", 3773) == Verdict.Deny
+    assert decide_port(a, "claude", "127.0.0.1", 3773) == Verdict.Deny
+    assert decide_port(a, "claude", "10.9.9.9", 4443) == Verdict.Deny
+    let b = parse_rules("mode * strict\ndeny claude localhost\nlocal claude 3773\ndeny * 10.9.9.9\nallow claude 10.9.9.9 4443\n")?
+    assert decide_port(b, "claude", "localhost", 3773) == Verdict.Deny
+    assert decide_port(b, "claude", "10.9.9.9", 4443) == Verdict.Deny
+    let off = parse_rules("mode claude off\ndeny * 10.9.9.9\ndeny * tracker.bad.test\n")?
+    assert decide_port(off, "claude", "10.9.9.9", 4443) == Verdict.Allow
+    assert decide_port(off, "claude", "tracker.bad.test", 443) == Verdict.Allow
+}
+
+test "four-field allow opens only app, private ip and port; hostname allow never opens private ip" {
+    let p = parse_rules("no-blocklist\nmode * shield\nallow claude 10.9.9.9 4443\nallow claude sneaky.good.test\nallow * *.good.test\nallow * 192.168.1.50\n")?
+    assert decide_port(p, "claude", "10.9.9.9", 4443) == Verdict.Allow
+    assert decide_port(p, "claude", "10.9.9.9", 4444) == Verdict.Deny
+    assert decide_port(p, "codex", "10.9.9.9", 4443) == Verdict.Deny
+    assert decide_port(p, "claude", "192.168.1.50", 9999) == Verdict.Allow
+    let broad = broad_private_allows(p)
+    assert broad.len() == 1 && broad[0].host == "192.168.1.50"
+    // Resolved private IP is refused for a hostname even when the hostname is allowed or local is set.
+    let priv_ip = parse_ip("10.9.9.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert decide_resolved_ip(p, "claude", "sneaky.good.test", priv_ip, 4443) == Verdict.Deny
+    let lo_ip = parse_ip("127.0.0.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let lp = parse_rules("no-blocklist\nmode * shield\nlocal claude 3773\n")?
+    assert decide_resolved_ip(lp, "claude", "other.good.test", lo_ip, 3773) == Verdict.Deny
+    assert decide_resolved_ip(lp, "claude", "localhost", lo_ip, 3773) == Verdict.Allow
+    assert decide_resolved_ip(lp, "claude", "127.0.0.1", lo_ip, 3773) == Verdict.Allow
+    // Four-field allow takes a public address too, and rejects a name or a bad port.
+    assert parse_err("no-blocklist\nallow claude 8.8.8.8 443\n") is .None
+    assert parse_err("no-blocklist\nallow claude api.good.test 443\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nallow claude 10.9.9.9 0\n") == .Some(BadRule { line: 2, kind: .Syntax })
+}
+
+test "empty, comments-only, and missing-blocklist rules fail; no-blocklist keeps private protection" {
+    assert parse_err("") == .Some(BadRule { line: 0, kind: .Empty })
+    assert parse_err("# just a comment\n\n") == .Some(BadRule { line: 0, kind: .Empty })
+    assert parse_err("mode * shield\nallow claude api.anthropic.com\n") == .Some(BadRule { line: 0, kind: .NoBlocklist })
+    let p = parse_rules("no-blocklist\nmode * shield\n")?
+    assert p.no_blocklist
+    assert decide_port(p, "claude", "127.0.0.1", 80) == Verdict.Deny
+    assert decide_port(p, "claude", "10.0.0.1", 443) == Verdict.Deny
+    assert decide_port(p, "claude", "8.8.8.8", 443) == Verdict.Deny
+    assert decide_port(p, "claude", "api.anthropic.com", 443) == Verdict.Allow
+}
+
+test "localhost resolving to a public address is refused in shield and strict" {
+    let pub_ip = parse_ip("45.10.10.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let sh = parse_rules("mode * shield\ndeny * tracker.bad.test\nlocal claude 3773\n")?
+    assert decide_resolved_ip(sh, "claude", "localhost", pub_ip, 3773) == Verdict.Deny
+    assert decide_resolved_ip(sh, "claude", "localhost", pub_ip, 4443) == Verdict.Deny
+    let st = parse_rules("mode * strict\ndeny * tracker.bad.test\nlocal claude 3773\n")?
+    assert decide_resolved_ip(st, "claude", "localhost", pub_ip, 3773) == Verdict.Deny
+}
+
+test "old three-field private allows match only their listed spelling" {
+    let p = parse_rules("no-blocklist\nmode * shield\nallow claude 127.0.0.01\nallow claude 127.1\nallow claude 10.011.011.011\n")?
+    let lo_ip = parse_ip("127.0.0.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let lan_ip = parse_ip("10.9.9.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert decide_port(p, "claude", "127.0.0.01", 8080) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "127.0.0.01", lo_ip, 8080) == Verdict.Allow
+    assert decide_port(p, "claude", "127.1", 8080) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "127.1", lo_ip, 8080) == Verdict.Allow
+    assert decide_port(p, "claude", "10.011.011.011", 4443) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "10.011.011.011", lan_ip, 4443) == Verdict.Allow
+    // Unlisted spellings of the same addresses stay closed.
+    assert decide_port(p, "claude", "127.0.0.1", 8080) == Verdict.Deny
+    assert decide_resolved_ip(p, "claude", "127.0.0.1", lo_ip, 8080) == Verdict.Deny
+    assert decide_port(p, "claude", "2130706433", 8080) == Verdict.Deny
+    assert decide_port(p, "claude", "10.9.9.9", 4443) == Verdict.Deny
+    assert decide_resolved_ip(p, "claude", "10.9.9.9", lan_ip, 4443) == Verdict.Deny
+}
+
+// ---------- step 5a: ssh rules, pinned allows, forbidden addresses, device rule edits ----------
+
+test "ssh pinned rule opens only app, name, pinned ip and port 22" {
+    let p = parse_rules("mode * strict\ndeny * tracker.bad.test\nssh claude box.tail.ts.net 100.64.0.9\n")?
+    let pin_ip = parse_ip_strict("100.64.0.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let other_ip = parse_ip_strict("100.64.0.10") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let pub_ip = parse_ip_strict("45.10.10.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert decide_port(p, "claude", "box.tail.ts.net", 22) == Verdict.Allow
+    assert decide_port(p, "claude", "BOX.TAIL.TS.NET.", 22) == Verdict.Allow
+    assert is_ssh_opened(p, "claude", "box.tail.ts.net", 22)
+    assert has_pinned_rule(p, "claude", "box.tail.ts.net", 22)
+    assert decide_resolved_ip(p, "claude", "box.tail.ts.net", pin_ip, 22) == Verdict.Allow
+    // Changed IP (private or public) is refused.
+    assert decide_resolved_ip(p, "claude", "box.tail.ts.net", other_ip, 22) == Verdict.Deny
+    assert decide_resolved_ip(p, "claude", "box.tail.ts.net", pub_ip, 22) == Verdict.Deny
+    // Other app, port, name, bare IP stay closed.
+    assert decide_port(p, "codex", "box.tail.ts.net", 22) == Verdict.Deny
+    assert decide_port(p, "claude", "box.tail.ts.net", 443) == Verdict.Deny
+    assert decide_port(p, "claude", "other.tail.ts.net", 22) == Verdict.Deny
+    assert decide_port(p, "claude", "100.64.0.9", 22) == Verdict.Deny
+    // Even in Shield mode, a pinned name resolving to a public IP is refused.
+    let sh = parse_rules("mode * shield\ndeny * tracker.bad.test\nssh claude box.tail.ts.net 100.64.0.9\n")?
+    assert decide_resolved_ip(sh, "claude", "box.tail.ts.net", pub_ip, 22) == Verdict.Deny
+    assert decide_resolved_ip(sh, "claude", "box.tail.ts.net", pin_ip, 22) == Verdict.Allow
+}
+
+test "ssh bare IP and public host rules" {
+    let p = parse_rules("mode * strict\ndeny * tracker.bad.test\nssh claude 100.64.0.9\nssh claude 192.168.1.50\nssh claude fd7a:115c:a1e0::9\nssh claude github.com\n")?
+    let tail = parse_ip_strict("100.64.0.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let lan = parse_ip_strict("192.168.1.50") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let v6 = parse_ip_strict("fd7a:115c:a1e0::9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let pub_ip = parse_ip_strict("45.10.10.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert decide_port(p, "claude", "100.64.0.9", 22) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "100.64.0.9", tail, 22) == Verdict.Allow
+    assert decide_port(p, "claude", "100.64.0.9", 8080) == Verdict.Deny
+    assert decide_port(p, "codex", "100.64.0.9", 22) == Verdict.Deny
+    assert decide_resolved_ip(p, "claude", "192.168.1.50", lan, 22) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "fd7a:115c:a1e0::9", v6, 22) == Verdict.Allow
+    // Public host ssh rule allows only public resolved IPs, never private.
+    assert decide_port(p, "claude", "github.com", 22) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "github.com", pub_ip, 22) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "github.com", tail, 22) == Verdict.Deny
+    assert decide_resolved_ip(p, "claude", "github.com", lan, 22) == Verdict.Deny
+    assert decide_port(p, "claude", "github.com", 443) == Verdict.Deny
+}
+
+test "ssh rejects wildcards and forbidden addresses however written" {
+    assert parse_err("no-blocklist\nssh * box.tail.ts.net 100.64.0.9\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nssh claude *.ts.net 100.64.0.9\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nssh claude *.github.com\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    for bad in [
+        "127.0.0.1", "127.1", "2130706433", "0x7f000001", "0177.0.0.1", "0", "0.0.0.0", "0.1.2.3",
+        "169.254.1.9", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+        "::", "::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:169.254.1.1", "::ffff:0.0.0.0",
+        "localhost", "a.localhost", "10.1",
+    ] {
+        assert parse_err("no-blocklist\nssh claude $bad\n") == .Some(BadRule { line: 2, kind: .Syntax })
+        assert parse_err("no-blocklist\nssh claude box.tail.ts.net $bad\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    }
+}
+
+test "deny and offline beat ssh rules in shield and strict" {
+    let tail = parse_ip_strict("100.64.0.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let p1 = parse_rules("mode * shield\nssh claude box.tail.ts.net 100.64.0.9\ndeny claude box.tail.ts.net\n")?
+    assert decide_port(p1, "claude", "box.tail.ts.net", 22) == Verdict.Deny
+    assert decide_resolved_ip(p1, "claude", "box.tail.ts.net", tail, 22) == Verdict.Deny
+    let p2 = parse_rules("mode * strict\ndeny * 100.64.0.9\nssh claude box.tail.ts.net 100.64.0.9\n")?
+    assert decide_port(p2, "claude", "box.tail.ts.net", 22) == Verdict.Deny
+    assert decide_resolved_ip(p2, "claude", "box.tail.ts.net", tail, 22) == Verdict.Deny
+    let p3 = parse_rules("no-blocklist\nmode claude offline\nssh claude box.tail.ts.net 100.64.0.9\n")?
+    assert decide_port(p3, "claude", "box.tail.ts.net", 22) == Verdict.Deny
+    assert decide_resolved_ip(p3, "claude", "box.tail.ts.net", tail, 22) == Verdict.Deny
+}
+
+test "five-field pinned allow opens only app, name, ip and port" {
+    let p = parse_rules("mode * strict\ndeny * tracker.bad.test\nallow claude box.tail.ts.net 100.64.0.9 8080\n")?
+    let pin = parse_ip_strict("100.64.0.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let other = parse_ip_strict("100.64.0.10") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let pub_ip = parse_ip_strict("45.10.10.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    assert decide_port(p, "claude", "box.tail.ts.net", 8080) == Verdict.Allow
+    assert !is_ssh_opened(p, "claude", "box.tail.ts.net", 8080)
+    assert has_pinned_rule(p, "claude", "box.tail.ts.net", 8080)
+    assert decide_resolved_ip(p, "claude", "box.tail.ts.net", pin, 8080) == Verdict.Allow
+    assert decide_resolved_ip(p, "claude", "box.tail.ts.net", other, 8080) == Verdict.Deny
+    assert decide_resolved_ip(p, "claude", "box.tail.ts.net", pub_ip, 8080) == Verdict.Deny
+    assert decide_port(p, "claude", "box.tail.ts.net", 8081) == Verdict.Deny
+    assert decide_port(p, "codex", "box.tail.ts.net", 8080) == Verdict.Deny
+    assert parse_err("no-blocklist\nallow * box.tail.ts.net 100.64.0.9 8080\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nallow claude *.ts.net 100.64.0.9 8080\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nallow claude box.tail.ts.net 127.0.0.1 8080\n") == .Some(BadRule { line: 2, kind: .Syntax })
+    assert parse_err("no-blocklist\nallow claude box.tail.ts.net 100.64.0.9 0\n") == .Some(BadRule { line: 2, kind: .Syntax })
+}
+
+test "one device line opens SSH only, by full name, short name and address" {
+    let p = parse_rules("no-blocklist\nmode * strict\ndevice claude devbox.tail.ts.net 100.64.0.9\ndevice claude 100.64.0.11\n")?
+    assert p.devices.len() == 2
+    for h in ["devbox.tail.ts.net", "devbox", "100.64.0.9", "100.64.0.11"] {
+        assert decide_port(p, "claude", h, 22) == .Allow
+        assert decide_port(p, "claude", h, 80) == .Deny
+        assert decide_port(p, "codex", h, 22) == .Deny
+    }
+    assert pinned_ips_for(p, "claude", "devbox", 22).len() == 1
+    // A first label that reads as a number or localhost is not a short name.
+    assert short_device_name("123.tail.ts.net") is .None
+    assert short_device_name("0x7f.tail.ts.net") is .None
+    assert short_device_name("localhost.tail.ts.net") is .None
+    assert short_device_name("devbox") is .None
+    for bad in ["device * devbox.tail.ts.net 100.64.0.9", "device claude *.ts.net 100.64.0.9", "device claude devbox.tail.ts.net 127.0.0.1", "device claude localhost 100.64.0.9", "device claude devbox.tail.ts.net", "device claude 100.64.0.9 100.64.0.10"] {
+        assert (try parse_rules("no-blocklist\n$bad\n")).is_err()
+    }
+}
+
+test "approving and removing a device edits only its own device line" {
+    let base = "mode * shield\ndeny * tracker.bad.test\n# keep comment\nssh claude devbox 100.64.0.9\n"
+    let ip = parse_ip_strict("100.64.0.9") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let ip2 = parse_ip_strict("100.64.0.99") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+    let u1 = add_device_rule(base, "claude", "devbox.tail.ts.net", ip)
+    assert u1.changed && u1.replaced_ips.len() == 0
+    assert u1.text == "${base}device claude devbox.tail.ts.net 100.64.0.9\n"
+    let u2 = add_device_rule(u1.text, "claude", "devbox.tail.ts.net", ip)
+    assert !u2.changed && u2.text == u1.text
+    let others = "${u1.text}device codex devbox.tail.ts.net 100.64.0.9\ndevice claude devbox.two.ts.net 100.64.0.10\n"
+    let moved = add_device_rule(others, "claude", "devbox.tail.ts.net", ip2)
+    assert moved.changed && moved.replaced_ips.len() == 1 && moved.replaced_ips[0] == ip
+    assert moved.text == "${base}device codex devbox.tail.ts.net 100.64.0.9\ndevice claude devbox.two.ts.net 100.64.0.10\ndevice claude devbox.tail.ts.net 100.64.0.99\n"
+    // Removed by name although the address has moved on; the user's ssh line stays.
+    let gone = remove_device_rules(u1.text, "claude", ["devbox.tail.ts.net"], [ip2])
+    assert gone.changed && gone.text == base && gone.replaced_ips[0] == ip
+    let by_ip = remove_device_rules(u1.text, "claude", [], [ip])
+    assert by_ip.changed && by_ip.text == base
+    let again = remove_device_rules(base, "claude", ["devbox.tail.ts.net"], [ip])
+    assert !again.changed && again.text == base
+    let q = parse_rules(base)?
+    assert can_reach(q, "claude", "devbox", ip)
+    assert lines_opening(base, "claude", ["devbox"], [ip]).len() == 1
+}
+
+test "ssh rules refuse reserved and special addresses, and keep the global ones" {
+    for bad in ["4000::1", "5f00::1", "100::1", "2001::1", "2001:2::1", "2001:db8::1", "2001:1::4", "2001:40::1", "2002::1", "3fff::1", "3fff:fff::1", "64:ff9b::102:304", "64:ff9b::1.2.3.4", "::1.2.3.4", "fec0::1", "fe80::1", "ff02::1", "::ffff:192.0.2.1", "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.1"] {
+        assert is_ssh_forbidden_ip(parse_ip(bad) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+    }
+    for good in ["2606:4700::1", "2001:4860::8888", "2001:200::1", "2001:db7::1", "2001:db9::1", "3ffe::1", "3fff:1000::1", "2001:3::1", "2001:4:112::1", "2001:20::1", "2001:30::1", "2001:1::1", "fd7a:115c:a1e0::9", "fc00::1", "::ffff:100.64.0.9", "100.64.0.9", "192.0.1.1", "192.168.1.9", "198.17.255.255", "198.20.0.1", "203.0.114.1", "8.8.8.8"] {
+        assert !is_ssh_forbidden_ip(parse_ip(good) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+    }
+    // A public-name rule reaches public addresses only.
+    let p = parse_rules("no-blocklist\nmode * strict\nssh claude git.example.com\n")?
+    for a in ["4000::1", "2001:db8::1", "198.18.0.1", "fd00::1", "100.64.0.9"] {
+        assert decide_resolved_ip(p, "claude", "git.example.com", parse_ip(a) ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), 22) == .Deny
+    }
+    assert decide_resolved_ip(p, "claude", "git.example.com", parse_ip("2606:4700::1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), 22) == .Allow
+}
+
+test "canonical_ip_str normalizes short private ip spellings for warnings" {
+    assert canonical_ip_str("127.1") == "127.0.0.1"
+    assert canonical_ip_str("10.011.011.011") == "10.9.9.9"
+    assert canonical_ip_str("192.168.1.50") == "192.168.1.50"
+}
+
+test "tailscale's Self entry is this computer, and only Off or local 22 is left open to it" {
+    let devs = fw.parse_tailscale_devices("{\"Self\":{\"HostName\":\"desk\",\"TailscaleIPs\":[\"100.64.0.1\"]},\"Peer\":{\"k\":{\"HostName\":\"devbox\",\"TailscaleIPs\":[\"100.64.0.9\"]}}}")?
+    assert devs.len() == 2
+    for d in devs { assert d.is_self == (d.short_name == "desk") }
+    let p = fw.parse_rules("no-blocklist\nallow claude 100.64.0.1 22\ndevice claude 100.64.0.1\nlocal codex 22\nmode grok off\n")?
+    for d in devs {
+        if !d.is_self { continue }
+        let a = fw.device_access(p, d)
+        assert a.approved.len() == 0 && a.others == ["codex (local rule)", "grok (mode Off)"]
+    }
+    assert fw.local_ssh_rules(p) == ["local codex 22"]
+    for h in ["localhost", "127.9.9.9", "127.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::"] { assert fw.is_own_literal(h) }
+    for h in ["100.64.0.1", "devbox", "github.com"] { assert !fw.is_own_literal(h) }
+}

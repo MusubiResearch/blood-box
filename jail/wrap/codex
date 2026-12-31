@@ -1,0 +1,42 @@
+#!/bin/sh
+# Blood Security Box: run this AI agent inside the Blood Firewall box.
+# Named after the agent it wraps (claude, codex, ...). Finds the real program later in PATH.
+# Skip the box once (outside the box only):  BLOODFW_BYPASS=1 <agent> ...
+name=$(basename "$0"); here=$(cd "$(dirname "$0")" && pwd)
+# Drop this folder and Omarchy's account dispatcher from PATH so the real binary behind them is used.
+newpath=""; old_ifs=$IFS; IFS=:
+for d in $PATH; do
+  [ "$d" = "$here" ] && continue
+  case "$d" in */omarchy/agent-accounts/bin) continue;; esac
+  newpath="${newpath:+$newpath:}$d"
+done
+IFS=$old_ifs; PATH=$newpath; export PATH
+# Decide whether we are inside the box ONLY by the read-only marker that only the launcher can place.
+# Never trust BLOODFW_APP or any other environment variable.
+in_box=0
+if [ -f /run/systemd/resolve/.bloodfw-box ] && grep -qx '# bloodfw-box' /run/systemd/resolve/.bloodfw-box 2>/dev/null; then
+  in_box=1
+fi
+is_dispatcher() {
+  case "$1" in */omarchy/agent-accounts/bin/*) return 0;; esac
+  [ -r "$1" ] || return 1
+  head -c 512 "$1" 2>/dev/null | grep -q 'omarchy-agent-account-exec'
+}
+real="${BLOODFW_REAL:-}"
+if [ -n "$real" ] && is_dispatcher "$real"; then real=""; fi
+if [ -z "$real" ]; then
+  IFS=:
+  for d in $PATH; do
+    case "$d" in */omarchy/agent-accounts/bin) continue;; esac
+    if [ -x "$d/$name" ] && ! is_dispatcher "$d/$name"; then real="$d/$name"; break; fi
+  done
+  IFS=$old_ifs
+fi
+unset BLOODFW_REAL
+[ -n "$real" ] || { echo "bloodfw: cannot find the real $name" >&2; exit 127; }
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+if [ "$in_box" = 1 ]; then exec "$real" "$@"; fi
+if [ "${BLOODFW_BYPASS:-}" = 1 ]; then exec "$real" "$@"; fi
+# The bloodfw of the same version as this wrapper, else the one on this computer.
+bfw="$here/../bin/bloodfw"; [ -x "$bfw" ] || bfw="$HOME/.local/bin/bloodfw"; [ -x "$bfw" ] || bfw=$(command -v bloodfw)
+exec "$bfw" run "$name" "$real" "$@"

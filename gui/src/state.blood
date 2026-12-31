@@ -1,0 +1,639 @@
+/// What the window knows, and the plain words for it. Everything except `read_*`, `reload`, `edit_rules` and what calls it is pure.
+/// All file reading goes through `read_snapshot`. Whether the gate runs, and which modes it enforces, come
+/// from the state it publishes (`fw.State`).
+namespace fwgui
+
+/// The window reads this many of the newest log lines.
+pub const LOG_LINES: u64 = 5000
+
+pub fn known() -> Vec<str> { fw.known_apps() }
+pub fn modes() -> Vec<str> { ["Shield", "Strict", "Offline", "Off"] }
+
+pub const SHIELD: u64 = 0
+pub const STRICT: u64 = 1
+pub const OFFLINE: u64 = 2
+pub const OFF: u64 = 3
+pub fn mode_ix(m: fw.Mode) -> u64 { match m { .Shield => SHIELD, .Strict => STRICT, .Offline => OFFLINE, .Off => OFF } }
+pub fn ix_mode(i: u64) -> fw.Mode { if i == STRICT { .Strict } else if i == OFFLINE { .Offline } else if i == OFF { .Off } else { .Shield } }
+
+/// The product name people know, for the app's rule name.
+pub fn display_name(app: str) -> str {
+    if app == "claude" { "Claude Code" } else if app == "codex" { "Codex" } else if app == "gemini" { "Gemini CLI" }
+    else if app == "cursor-agent" { "Cursor" } else if app == "grok" { "Grok" } else { app.clone() }
+}
+
+// ---------- the one place that reads files ----------
+
+/// What the window could learn from the rules file.
+@derive(Copy, Eq)
+pub enum Rules { Good, Missing, Unreadable, Broken { line: u64 } }
+
+/// Everything the window reads from outside, once a second.
+pub struct Snapshot {
+    pub gate_up: bool, pub rules: Rules, pub rules_text: str,
+    pub log: Vec<str>, pub log_cut: bool, pub log_ok: bool,
+    pub now: u64, pub offset: i64,
+    /// The apps as the gate last published them.
+    pub published: Vec<fw.AppState> = [],
+    /// A gate runs, but publishes nothing. Then: what the gate said is wrong with the rules file.
+    pub alive: bool = false, pub gate_error: str = "",
+}
+
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+pub fn judge(text: str) -> Rules {
+    try { let _ = fw.parse_rules(text)?; .Good } catch { fw.BadRule { line, .. } => .Broken { line } }
+}
+
+pub fn read_rules(path: str) -> (Rules, str) needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(path) ?? true
+    if !there { return (.Missing, "") }
+    let .Some(text) = read_text(path) else { return (.Unreadable, "") }
+    (judge(text), text)
+}
+
+pub fn read_snapshot(rules_path: str, log_path: str, state_path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } {
+    let (rules, rules_text) = read_rules(rules_path)
+    let log: Vec<str> = []
+    let log_cut = false
+    let log_ok = true
+    if std.sys.Fs.exists(log_path) ?? true {
+        match read_text(log_path) {
+            .Some(full) => {
+                let lines = full.lines()
+                let from = if lines.len() > LOG_LINES { lines.len() - LOG_LINES } else { 0 }
+                log_cut = from > 0
+                for k in from..lines.len() { log.push(lines[k].clone()) }
+            }
+            .None => { log_ok = false }
+        }
+    }
+    let wall = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(wall) ?? 0
+    let now = (wall.ns / 1000000000).to_u64()
+    let published: Vec<fw.AppState> = []
+    let gate_up = false
+    let gate_error = ""
+    let alive = fw.alive_now(read_text("${std.path.parent(state_path) ?? "."}/gate.alive") ?? "", now)
+    if fw.parse_state(read_text(state_path) ?? "") is .Some(st) {
+        gate_up = now <= st.time + fw.STATE_STALE
+        gate_error = st.error.clone()
+        for a in st.apps { published.push(fw.AppState { app: a.app.clone(), mode: a.mode, open: a.open, allowed: a.allowed, blocked: a.blocked }) }
+    }
+    Snapshot { gate_up, rules, rules_text, log, log_cut, log_ok, now, offset, published, alive, gate_error }
+}
+
+// ---------- log lines ----------
+
+/// Value of "key":"value" in one JSON log line ("" when absent).
+pub fn field(line: str, key: str) -> str {
+    let tag = "\"$key\":\""
+    let n = line.len()
+    let at = line.find(tag) ?? n + 1
+    if at > n { return "" }
+    let start = at + tag.len()
+    let rest: view str = line[start..n]
+    let end = rest.find("\"") ?? n + 1
+    if end > rest.len() { return "" }
+    let v: view str = rest[0..end]
+    v.to_owned()
+}
+
+/// Value of "key":123 in one JSON log line (0 when absent).
+pub fn num(line: str, key: str) -> u64 {
+    let tag = "\"$key\":"
+    let n = line.len()
+    let at = line.find(tag) ?? n + 1
+    if at > n { return 0 }
+    let i = at + tag.len()
+    let v: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48).to_u64()
+        i += 1
+    }
+    v
+}
+
+/// How long ago, in words.
+pub fn ago(ts: u64, now: u64) -> str {
+    if ts == 0 { return "" }
+    if ts >= now { return "now" }
+    let d = now - ts
+    if d < 5 { "now" } else if d < 60 { "${d}s ago" } else if d < 3600 { "${d / 60}m ago" } else if d < 86400 { "${d / 3600}h ago" }
+    else if d < 172800 { "1 day ago" } else { "${d / 86400} days ago" }
+}
+
+/// Unix time of the last local midnight.
+pub fn midnight(now: u64, offset: i64) -> u64 {
+    let local = now.to_i64() + offset
+    let since = local % 86400
+    (now.to_i64() - since).to_u64()
+}
+
+/// One app: its mode in the rules file, and what the log says about it.
+pub struct Row { pub app: str, pub mode: u64, pub seen: bool, pub last: u64, pub blocked_today: u64 }
+
+/// One list entry: `count` connections of one app to one host with one verdict and one reason. `ts` is the newest.
+/// `key` stays the same while the entry grows, so an open entry stays open.
+pub struct Line { pub app: str, pub host: str, pub port: u64, pub deny: bool, pub why: str, pub ts: u64, pub count: u64, pub key: str }
+
+fn same(a: Line, b: Line) -> bool { a.app == b.app && a.host == b.host && a.deny == b.deny && a.why == b.why }
+
+fn parse_line(l: str) -> Line {
+    Line { app: field(l, "app"), host: field(l, "host"), port: num(l, "port"), deny: field(l, "verdict") == "deny", why: field(l, "reason"), ts: num(l, "ts"), count: 1, key: "" }
+}
+
+// ---------- window state ----------
+
+pub struct Logo { pub name: str, pub id: ui.ImageId }
+
+pub const PAGE_HOME: u64 = 0
+pub const PAGE_ACTIVITY: u64 = 1
+pub const PAGE_RULES: u64 = 2
+pub const PAGE_ABOUT: u64 = 3
+/// Opened from Home, so it has no tab.
+pub const PAGE_MODE: u64 = 4
+pub const PAGE_DEVICES: u64 = 5
+/// One device, opened from Devices.
+pub const PAGE_DEVICE: u64 = 6
+
+pub struct Gui {
+    // read from outside
+    pub gate_up: bool, pub rules: Rules, pub rules_text: str, pub policy: fw.Policy, pub log_ok: bool, pub now: u64,
+    pub rows: Vec<Row>, pub feed: Vec<Line>, pub hits: Vec<Line>, pub blocked_today: u64, pub partial: bool,
+    // where things are
+    pub logos: Vec<Logo>, pub logos_tried: bool, pub light: bool,
+    pub rules_path: str, pub log_path: str, pub state_path: str,
+    /// True when the gate has published its modes, so they can be shown even if the rules file cannot be used.
+    pub told: bool,
+    pub alive: bool = false, pub gate_error: str = "",
+    // what the user is doing
+    pub page: u64, pub app: str, pub draft: u64, pub show_all: bool, pub open: str, pub from: u64,
+    pub unfold: bool, pub raw: bool, pub note: str, pub note_bad: bool,
+    // Tailscale devices: the question, its last good answer, and the ticks not saved yet
+    pub login_counts: Vec<u64> = [],
+    pub boxed: bool, pub ask: Ask, pub tail: Vec<fw.Device>, pub tail_ok: bool, pub devs: Vec<Dev>, pub dev: str, pub picks: Vec<Pick>,
+}
+
+/// Build the window state from one snapshot. Pure.
+pub fn build(move snap: Snapshot) -> Gui {
+    let policy = if snap.rules is .Good { fw.parse_rules(snap.rules_text) ?? fw.Policy.empty() } else { fw.Policy.empty() }
+    let devs = dev_rows(policy, [])
+    let day = midnight(snap.now, snap.offset)
+    let rows: Vec<Row> = []
+    for k in known() { rows.push(Row { app: k.clone(), mode: 0, seen: false, last: 0, blocked_today: 0 }) }
+    for am in policy.modes { if am.app != "*" && !any_app(rows.view_of(), am.app) { rows.push(Row { app: am.app.clone(), mode: 0, seen: false, last: 0, blocked_today: 0 }) } }
+    for a in snap.published { if !any_app(rows.view_of(), a.app) { rows.push(Row { app: a.app.clone(), mode: 0, seen: false, last: 0, blocked_today: 0 }) } }
+    let oldest: u64 = 0
+    let today: u64 = 0
+    let feed: Vec<Line> = []
+    let hits: Vec<Line> = []
+    let i = snap.log.len()
+    while i > 0 {
+        i -= 1
+        let raw = snap.log[i]
+        let ts = num(raw, "ts")
+        if ts > 0 { oldest = ts }
+        if !raw.starts_with("{\"app\"") { continue }
+        let l = parse_line(raw)
+        let at = rows.len()
+        for j in 0..rows.len() { if rows[j].app == l.app { at = j } }
+        if at == rows.len() { rows.push(Row { app: l.app.clone(), mode: 0, seen: false, last: 0, blocked_today: 0 }) }
+        rows[at].seen = true
+        if ts > rows[at].last { rows[at].last = ts }
+        if l.deny {
+            if ts >= day { today += 1; rows[at].blocked_today = rows[at].blocked_today + 1 }
+            let found = for j in 0..hits.len() { if same(hits[j], l) { hits[j].count = hits[j].count + 1; if ts > hits[j].ts { hits[j].ts = ts }; break true } } else { false }
+            if !found {
+                let h = parse_line(raw)
+                h.key = "${h.app}|${h.host}|${h.why}"
+                hits.push(move h)
+            }
+        }
+        let k = feed.len()
+        if k > 0 && same(feed[k - 1], l) {
+            feed[k - 1].count = feed[k - 1].count + 1
+            feed[k - 1].key = "${l.app}|${l.host}|${l.why}|$ts"
+            continue
+        }
+        l.key = "${l.app}|${l.host}|${l.why}|$ts"
+        feed.push(move l)
+    }
+    // The same modes `bloodfw status` and the MCP give.
+    let active = fw.status_rows(snap.published.view_of(), fw.Seeing { running: snap.gate_up, file_ok: snap.rules is .Good }, policy)
+    for j in 0..rows.len() {
+        let mode = fw.mode_for(policy, rows[j].app)
+        for a in active { if a.app == rows[j].app { mode = a.mode } }
+        rows[j].mode = mode_ix(mode)
+    }
+    hits.sort_by({ a, b => if a.ts > b.ts { .Less } else if a.ts < b.ts { .Greater } else { .Equal } })
+    Gui {
+        gate_up: snap.gate_up, rules: snap.rules, rules_text: snap.rules_text.clone(), policy, log_ok: snap.log_ok, now: snap.now,
+        rows, feed, hits, blocked_today: today, partial: snap.log_cut && oldest >= day,
+        logos: [], logos_tried: false, light: false, rules_path: "", log_path: "", state_path: "", told: snap.published.len() > 0, alive: snap.alive, gate_error: snap.gate_error.clone(),
+        page: PAGE_HOME, app: "", draft: 0, show_all: false, open: "", from: 0, unfold: false, raw: false, note: "", note_bad: false,
+        boxed: false, ask: .Idle, tail: [], tail_ok: false, devs, dev: "", picks: [],
+    }
+}
+
+fn any_app(rows: [Row], app: str) -> bool {
+    for r in rows { if r.app == app { return true } }
+    false
+}
+
+pub fn reload(mut g: Gui) needs { std.sys.Fs, std.sys.Clock } {
+    let snap = read_snapshot(g.rules_path, g.log_path, g.state_path)
+    if g.page == PAGE_LOGINS && !g.boxed {
+        let dir = std.path.parent(g.log_path) ?? "."
+        g.login_counts = login_counts("$dir/logins.log", midnight(snap.now, snap.offset))
+    }
+    let f = build(snap)
+    g.gate_up = f.gate_up
+    g.told = f.told
+    g.alive = f.alive
+    g.gate_error = f.gate_error.clone()
+    g.rules = f.rules
+    g.rules_text = std.mem.take(mut f.rules_text)
+    g.policy = std.mem.replace(mut f.policy, fw.Policy.empty())
+    g.log_ok = f.log_ok
+    g.now = f.now
+    g.rows = std.mem.take(mut f.rows)
+    g.feed = std.mem.take(mut f.feed)
+    g.hits = std.mem.take(mut f.hits)
+    g.blocked_today = f.blocked_today
+    g.partial = f.partial
+    g.devs = dev_rows(g.policy, g.tail.view_of())
+}
+
+pub fn row_of(s: Gui, app: str) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].app == app { return .Some(i) } }
+    .None
+}
+
+// ---------- status (SPEC section 3) ----------
+
+@derive(Copy, Eq)
+pub enum State { Silent, Behind, StoppedBroken { line: u64 }, Stopped, Missing, Unreadable, Broken { line: u64 }, AppOff, NoApp, Normal }
+
+/// What the app rows add up to.
+@derive(Copy) pub struct Apps { pub any_off: bool, pub any_seen: bool }
+
+/// The first row that matches wins.
+pub fn status(gate_up: bool, rules: Rules, apps: Apps) -> State {
+    if !gate_up { return match rules { .Broken { line } => .StoppedBroken { line }, _ => .Stopped } }
+    match rules {
+        .Missing => .Missing,
+        .Unreadable => .Unreadable,
+        .Broken { line } => .Broken { line },
+        .Good => if apps.any_off { .AppOff } else if !apps.any_seen { .NoApp } else { .Normal },
+    }
+}
+
+pub fn state_of(s: Gui) -> State {
+    let off = false
+    let seen = !s.log_ok
+    for r in s.rows { if r.mode == OFF { off = true }; if r.seen { seen = true } }
+    if !s.gate_up && s.alive { return .Silent }
+    // The file is good now, but the gate has not taken it over yet.
+    if s.gate_up && s.rules is .Good && !s.gate_error.is_empty() { return .Behind }
+    status(s.gate_up, s.rules, Apps { any_off: off, any_seen: seen })
+}
+
+/// No gate runs at all, so nothing gets out.
+pub fn stopped(s: Gui) -> bool { !s.gate_up && !s.alive }
+
+@derive(Copy, Eq) pub enum Tone { Ok, Warn, Bad, Mute }
+
+/// The one message at the top of Home. `line` > 0 adds a button that shows that line of the rules file.
+pub struct Banner { pub tone: Tone, pub chip: str, pub head: str, pub text: str, pub next: str, pub code: str, pub line: u64 }
+
+pub const START: str = "systemctl --user start bloodfw-gate"
+
+pub fn banner(s: Gui) -> Banner {
+    match state_of(s) {
+        .Silent => Banner {
+            tone: .Warn, chip: "Cannot tell", head: "A firewall runs that this window cannot read",
+            text: "It is probably an older version, still running after an update. Apps started through it may have internet. What it filters cannot be shown here.",
+            next: "Next: restart it. Type this in a terminal:", code: "bloodfw-setup --restart", line: 0,
+        },
+        .Behind => Banner {
+            tone: .Warn, chip: "Older rules", head: "The firewall still uses older rules",
+            text: "The rules file is good again, but the running firewall has not taken it over yet. That takes about a second.",
+            next: "", code: "", line: 0,
+        },
+        .StoppedBroken { line } => Banner {
+            tone: .Bad, chip: "Stopped", head: "The firewall is stopped",
+            text: if line > 0 { "Apps started through it have no internet right now. It cannot start because line $line of the rules file has a mistake." } else { "Apps started through it have no internet right now. It cannot start because the rules file is empty or has no deny rules." },
+            next: if line > 0 { "Next: fix line $line, then start the firewall. Type this in a terminal:" } else { "Next: fix the rules file, then start the firewall. Type this in a terminal:" }, code: START, line,
+        },
+        .Stopped => {
+            let extra = match s.rules { .Missing => " The rules file is missing too. Put it back first.", .Unreadable => " The rules file cannot be read either. Fix that first.", _ => "" }
+            let next = match s.rules {
+                .Missing => "Next: put back ${s.rules_path}, then start the firewall. Type this in a terminal:",
+                .Unreadable => "Next: make ${s.rules_path} readable, then start the firewall. Type this in a terminal:",
+                _ => "Next: start it. Type this in a terminal:",
+            }
+            Banner { tone: .Bad, chip: "Stopped", head: "The firewall is stopped", text: "Apps started through it have no internet right now. They are not left open.$extra", next, code: START, line: 0 }
+        }
+        .Missing => Banner {
+            tone: .Warn, chip: "Rules problem", head: "The rules file is missing",
+            text: "The running firewall keeps the last rules it read. Modes cannot be changed until the file is back.",
+            next: "Next: put this file back before the firewall restarts.", code: s.rules_path.clone(), line: 0,
+        },
+        .Unreadable => Banner {
+            tone: .Warn, chip: "Rules problem", head: "The rules file cannot be read",
+            text: "The running firewall keeps the last rules it read. Modes cannot be changed until the file can be read.",
+            next: "Next: make this file readable before the firewall restarts.", code: s.rules_path.clone(), line: 0,
+        },
+        .Broken { line } => Banner {
+            tone: .Warn, chip: "Rules problem", head: "The rules file has a mistake",
+            text: if line > 0 { "Line $line cannot be read. The running firewall keeps the last good rules. Modes cannot be changed until it is fixed." } else { "The rules file is empty or has no deny rules (add a deny rule or 'no-blocklist'). The running firewall keeps the last good rules. Modes cannot be changed until it is fixed." },
+            next: if line > 0 { "Next: fix line $line before the firewall restarts." } else { "Next: fix the rules file before the firewall restarts." }, code: "", line,
+        },
+        .AppOff => off_banner(s),
+        .NoApp => Banner {
+            tone: .Mute, chip: "No apps yet", head: "Ready, but no app has used it yet",
+            text: "The firewall is running. An app is only filtered when it starts through Blood Firewall.",
+            next: "Next: start an app through it. For example:", code: "bloodfw run claude", line: 0,
+        },
+        .Normal => Banner { tone: .Ok, chip: "Filtering on", head: "Filtering is on", text: "Apps started through Blood Firewall are checked against your rules.", next: "", code: "", line: 0 },
+    }
+}
+
+fn off_banner(s: Gui) -> Banner {
+    let off: Vec<str> = []
+    for r in s.rows { if r.mode == OFF { off.push(display_name(r.app)) } }
+    let n = off.len()
+    let head = if n == 1 { "${off[0]} is not filtered" } else if n == 2 { "${off[0]} and ${off[1]} are not filtered" } else { "$n apps are not filtered" }
+    let text = if n == 1 { "Its mode is Off, so your block list is not used for it." } else { "Their mode is Off, so your block list is not used for them." }
+    // An app without its own line follows `mode *`, so "other apps are filtered" is only true when that is not Off.
+    if n < s.rows.len() && s.policy.default_mode != .Off { text.push(" Other apps started through the firewall are still filtered.") }
+    let next = if n == 1 { "Next: open ${off[0]} below and pick Shield." } else { "Next: open each of them below and pick Shield." }
+    Banner { tone: .Warn, chip: if n == s.rows.len() { "Filtering off" } else { "Partly off" }, head, text, next, code: "", line: 0 }
+}
+
+pub fn blocked_head(n: u64, partial: bool) -> str {
+    if partial {
+        if n == 0 { "Nothing blocked in the part of today we can see" } else { "At least $n ${if n == 1 { "connection" } else { "connections" }} blocked today" }
+    } else if n == 0 { "Nothing blocked today" }
+    else if n == 1 { "1 connection blocked today" } else { "$n connections blocked today" }
+}
+
+pub fn row_text(r: Row, now: u64, partial: bool) -> str {
+    if !r.seen { return "Start it with: bloodfw run ${r.app}" }
+    "Last connection ${ago(r.last, now)} · ${if partial { "at least " } else { "" }}${r.blocked_today} blocked today"
+}
+
+// ---------- modes (SPEC section 4) ----------
+
+fn covered(deny: str, host: str) -> bool { deny == host || fw.host_matches(deny, host) }
+
+/// The addresses that count for an app: its deny list, or the allowed ones no deny rule takes away.
+pub fn hosts_for(p: fw.Policy, app: str, allow: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in p.rules {
+        if r.allow != allow || !fw.app_matches(r.app, app) || out.contains(r.host) { continue }
+        let gone = false
+        if allow { for d in p.rules { if !d.allow && fw.app_matches(d.app, app) && covered(d.host, r.host) { gone = true } } }
+        if !gone { out.push(r.host.clone()) }
+    }
+    out
+}
+
+pub fn mode_line(m: u64) -> str {
+    if m == STRICT { "Only addresses you allowed." } else if m == OFFLINE { "No network at all." } else if m == OFF { "No filtering." } else { "Internet works, except your block list." }
+}
+
+/// The second line of a mode card, worked out from the rules file.
+pub fn mode_fact(p: fw.Policy, app: str, m: u64) -> str {
+    let name = display_name(app)
+    if m == OFFLINE { return "$name cannot reach its online AI model in this mode." }
+    if m == OFF { return "Your block list is not used. Your home network and this computer are open to it too." }
+    let hosts = hosts_for(p, app, m == STRICT)
+    let n = hosts.len()
+    if m == STRICT {
+        return if n == 0 { "You have not allowed any address for $name, so it will not reach the internet." }
+        else if n == 1 { "1 address is allowed: ${hosts[0]}. Features that need others will stop working." }
+        else { "$n addresses are allowed, including ${hosts[0]}. Features that need others will stop working." }
+    }
+    let list = if n == 0 { "No address is on your block list for $name." } else if n == 1 { "1 address is blocked for $name." } else { "$n addresses are blocked for $name." }
+    "$list Your home network and this computer stay closed unless a rule opens them."
+}
+
+@derive(Copy, Eq) pub enum Saved { Done, Same, UnknownApp, Conflict, Refused(Rules), Failed { changed: bool } }
+
+/// Change the rules file. Nothing is written unless the file on disk is there, readable and valid right now, and the
+/// changed text is valid too. `change` gets the text and gives the new one, or None to give up.
+/// Locks the rules file's current inode (verifying after lock and retrying if another writer replaced it)
+/// so simultaneous CLI and window saves both survive, or report a conflict.
+fn edit_rules(path: str, change: |str| -> Option<str>) -> Saved needs { std.sys.Fs } {
+    let there = std.sys.Fs.exists(path) ?? true
+    if !there { return .Refused(.Missing) }
+    for _ in 0..8 {
+        let lfd = try { std.sys.Fs.open(path, .Read)? } catch {
+            std.sys.IoError { kind, .. } => return if kind == .NotFound { .Refused(.Missing) } else { .Refused(.Unreadable) }
+        }
+        defer std.sys.Fs.close_quiet(move lfd)
+        let locked: Option<std.sys.IoKind> = try { std.sys.Fs.lock(lfd, .Exclusive)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        if locked is .Some(kind) { return if kind == .WouldBlock { .Conflict } else { .Failed { changed: false } } }
+        defer { let _ = try std.sys.Fs.lock(lfd, .Unlock) }
+        let fd_ino: Option<u64> = try { .Some(std.sys.Fs.stat_fd(lfd)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let path_ino: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fi) = fd_ino else { return .Failed { changed: false } }
+        let .Some(pi) = path_ino else { return .Refused(.Missing) }
+        if fi != pi { continue }
+        let (rules, text) = read_rules(path)
+        if !(rules is .Good) { return .Refused(rules) }
+        let .Some(next) = change(text) else { return .Failed { changed: false } }
+        if next == text { return .Same }
+        if !(judge(next) is .Good) { return .Failed { changed: false } }
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(next).view_of())).is_ok() { return .Done }
+        let (_, left) = read_rules(path)
+        return .Failed { changed: left != text }
+    }
+    .Conflict
+}
+
+/// Write one app's mode, if the app is known.
+pub fn save_mode(path: str, app: str, mode: u64) -> Saved needs { std.sys.Fs } {
+    if !fw.is_known_app(app) { return .UnknownApp }
+    edit_rules(path) { text =>
+        let before = fw.parse_rules(text) ?? fw.Policy.empty()
+        if mode_ix(fw.mode_for(before, app)) == mode { .Some(text.clone()) } else {
+            let next = fw.set_mode(text, app, ix_mode(mode))
+            let after = fw.parse_rules(next) ?? fw.Policy.empty()
+            if after.rules.len() != before.rules.len() || after.ssh_rules.len() != before.ssh_rules.len() || after.pinned_allows.len() != before.pinned_allows.len() || mode_ix(fw.mode_for(after, app)) != mode { .None } else { .Some(next) }
+        }
+    }
+}
+
+/// Why a save did not happen, and what to do about it.
+fn save_problem(r: Saved, path: str) -> str {
+    match r {
+        .Conflict => "Could not save. Nothing changed. Another program is changing the rules file right now. Try again."
+        .Refused(why) => "Could not save. Nothing changed. ${match why {
+            .Missing => "Put the rules file back first: $path",
+            .Broken { line } => if line > 0 { "Fix line $line of the rules file first: $path" } else { "Fix the rules file first (empty or missing deny rules): $path" },
+            _ => "Make the rules file readable first: $path",
+        }}"
+        .Failed { changed } => if changed { "Could not finish saving, and the rules file changed. Check it: $path" } else { "Could not save. Nothing changed. Check that you can write to $path and that the disk is not full, then try again." }
+        _ => "Could not save. Nothing changed."
+    }
+}
+
+/// Apply the picked mode. Only this writes.
+pub fn apply(mut g: Gui) needs { std.sys.Fs, std.sys.Clock } {
+    if g.page != PAGE_MODE || g.app.is_empty() { return }
+    let name = display_name(g.app)
+    let mode = modes()[g.draft].clone()
+    let path = g.rules_path.clone()
+    let done = false
+    match save_mode(path, g.app, g.draft) {
+        .Done => {
+            done = true
+            let then = if g.draft == OFFLINE && g.gate_up { "Its open connections close within two seconds." } else { follow(g.gate_up) }
+            g.note = "Saved: $mode for $name. $then"
+        }
+        .Same => { done = true; g.note = "$name was already set to $mode. Nothing changed." }
+        .UnknownApp => g.note = "Could not save. Nothing changed. Unknown app: ${g.app}"
+        r => g.note = save_problem(r, path)
+    }
+    g.note_bad = !done
+    reload(mut g)
+    if done { g.page = PAGE_HOME }
+}
+
+pub fn follow(gate_up: bool) -> str { if gate_up { "New connections follow within about a second." } else { "The change starts when the firewall runs again." } }
+
+// ---------- reasons (SPEC section 5) ----------
+
+/// Why a connection was blocked, in words. `todo` may be followed by `lines`, exact lines of the rules file.
+pub struct Why { pub title: str, pub detail: str, pub todo: str, pub lines: Vec<str> }
+
+fn why(title: str, detail: str, todo: str) -> Why { Why { title: title.clone(), detail: detail.clone(), todo: todo.clone(), lines: [] } }
+
+/// The deny lines in the file that block this host for this app today, as written, and whether one is for every app.
+pub fn deny_lines(text: str, app: str, host: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let every = false
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("deny") { continue }
+        let one = fw.parse_rules(t) ?? fw.Policy.empty()
+        for r in one.rules {
+            if !r.allow && fw.app_matches(r.app, app) && fw.host_matches(r.host, host) {
+                out.push(t.clone())
+                if r.app == "*" { every = true }
+            }
+        }
+    }
+    (out, every)
+}
+
+const AT_THE_TIME: str = "This is worked out from today's rules. The log does not say which rule was used at the time."
+
+/// The words for one log line. `rules-*` codes are matched against today's rules, and say so.
+pub fn explain(s: Gui, l: Line) -> Why {
+    let name = display_name(l.app)
+    let code = l.why.clone()
+    if !l.deny {
+        return if code == "dial-failed" { why("Allowed, but the site did not answer", "The firewall let it through, but the connection could not be made.", "") }
+        else { why("Allowed", "The firewall let this through.", "") }
+    }
+    if code == "rules-offline" { return why("App was set to Offline", "$name was in Offline mode, so every connection was blocked.", "To let it connect, open Home and change the mode for $name.") }
+    if code == "sni-mismatch" { return why("Address did not match", "$name asked for this address, but the connection itself named a different one.", "If it keeps happening, check what the app was doing.") }
+    if code == "no-sni" { return why("Address could not be checked", "The connection did not say which address it was for. Shield and Strict block those.", "") }
+    if code == "not-tls" { return why("Not an encrypted connection", "Traffic to the internet must be encrypted (TLS), or SSH on port 22. This was neither.", "If it keeps happening, check what the app was doing.") }
+    if code == "bad-tls" { return why("Broken connection start", "The start of the encrypted connection could not be read in full, so nothing was sent on.", "") }
+    if code == "hello-too-large" { return why("Connection start too large", "The start of the encrypted connection was larger than the firewall reads, so nothing was sent on.", "") }
+    if code == "mode-offline" { return why("Closed by Offline", "$name was switched to Offline, so its open connections were closed.", "To let it connect, open Home and change the mode for $name.") }
+    if code == "timeout" { return why("Never finished starting", "The connection did not say what it wanted within 15 seconds, so it was closed.", "") }
+    if code == "too-many" { return why("Too many connections", "$name had too many connections open at once, so a new one was turned away.", "") }
+    if code == "ip-needs-rule" {
+        return Why { title: "Bare IP address", detail: "$name asked for an address with no name. The firewall only allows that when a rule names the address and the port.", todo: "To allow it, add this line to the rules file:", lines: ["allow ${l.app} ${l.host} ${l.port}"] }
+    }
+    if code == "device-changed" { return why("Device address changed", "This device's address no longer matches the address pinned in your rules, so the connection was blocked.", "Check the device in Tailscale and update the rule if its address really changed.") }
+    if code == "this-computer" { return why("This computer", "SSH from $name into the computer it runs on would give it a shell outside the box, so the firewall refuses it.", "") }
+    if code == "self-check-failed" { return why("Address could not be checked", "The firewall could not check whether this address is this computer, so it refused the connection.", "") }
+    if code == "bad-ssh" { return why("Not a valid SSH connection", "An SSH rule only allows real SSH traffic. This connection did not start with a valid SSH handshake.", "Check what the app was trying to send.") }
+    if code == "bad-request" { return why("Request could not be read", "The app sent something the firewall could not read.", "") }
+    let private_why = why("Private address", "This address is on your home network or this computer. $name can only reach those if a rule opens them.", "If you did not expect this, check what the app was doing.")
+    if code == "private-address" { return private_why }
+    if code != "rules-shield" && code != "rules-strict" { return why("Blocked", "Reason in the log: ${if code.is_empty() { "none" } else { code }}", "") }
+    if l.host == "invalid" { return why("Not a valid address", "$name asked for an address the firewall could not read, so it was blocked.", "") }
+    let private = fw.is_private_host(l.host)
+    if !(s.rules is .Good) {
+        return if private { private_why } else { why("Blocked by your rules", "The rules file cannot be used right now, so the exact rule is not known.", "") }
+    }
+    let (lines, every) = deny_lines(s.rules_text, l.app, l.host)
+    if lines.len() > 0 {
+        let todo = if lines.len() == 1 { "To allow it, delete this line from the rules file:" } else { "To allow it, delete these lines from the rules file:" }
+        let all = if !every { "" } else if lines.len() == 1 { " This line blocks it for every app." } else { " A line with * blocks it for every app." }
+        return Why { title: "On your block list", detail: "Your rules file blocks this address for $name.$all $AT_THE_TIME", todo, lines }
+    }
+    let gone = why("Blocked by your rules at that time", "Your rules file does not block this address today. The log does not say which rule was used at the time.", "")
+    let opened = false
+    for r in s.policy.rules { if r.allow && fw.app_matches(r.app, l.app) && (r.port == 0 || r.port.to_u64() == l.port) && (if private { r.host == l.host } else { fw.host_matches(r.host, l.host) }) { opened = true } }
+    if private {
+        if opened || (l.port <= 65535 && fw.local_ok(s.policy, l.app, l.host, l.port.to_u16())) { return why("Blocked by your rules at that time", "Your rules file opens this address now.", "") }
+        return private_why
+    }
+    if code == "rules-shield" { return gone }
+    if opened { return why("Blocked by your rules at that time", "This address is on your allowed list now.", "") }
+    Why { title: "Not on the allowed list", detail: "$name was in Strict mode, which only lets through addresses you allowed. This one is not on your allowed list today.", todo: "To allow it, add this line to the rules file:", lines: ["allow ${l.app} ${l.host}"] }
+}
+
+pub fn host_label(h: str) -> str { if h == "invalid" || h.is_empty() { "Unknown address" } else { h.clone() } }
+
+/// A host cut at the start, so its end (who owns it) stays: `widths[i]` is the width of byte i.
+pub fn cut_start(host: str, widths: [f32], dots: f32, room: f32) -> str {
+    let n = host.len()
+    let total: f32 = 0.0
+    for w in widths { total += w }
+    if total <= room || n != widths.len() { return host.clone() }
+    let used = dots
+    let at = n
+    while at > 0 && used + widths[at - 1] <= room { at -= 1; used += widths[at] }
+    let tail: view str = host[at..n]
+    "…$tail"
+}
+
+// ---------- the rules file as lists (slice 6) ----------
+
+@derive(Copy, Eq) pub enum Kind { Deny, Allow, Local }
+pub struct Item { pub kind: Kind, pub what: str, pub who: str }
+
+fn who_of(app: str) -> str { if app == "*" { "every app" } else { display_name(app) } }
+
+pub fn rule_items(p: fw.Policy) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for r in p.rules { if !r.allow { out.push(Item { kind: .Deny, what: r.host.clone(), who: who_of(r.app) }) } }
+    for r in p.rules {
+        if r.allow {
+            let what = if r.port > 0 { "${r.host}:${r.port}" } else if fw.is_private_host(r.host) { "${r.host} (all ports)" }
+                else if fw.parse_ip(r.host) is .Some(_) { "${r.host} (opens nothing: add a port)" } else { r.host.clone() }
+            out.push(Item { kind: .Allow, what, who: who_of(r.app) })
+        }
+    }
+    for d in p.devices {
+        let ip = fw.ip_text(d.ip)
+        out.push(Item { kind: .Allow, what: if d.name.is_empty() { "SSH $ip" } else { "SSH ${d.name} ($ip)" }, who: who_of(d.app) })
+    }
+    for s in p.ssh_rules {
+        if s.from_device { continue }
+        let what = match s.ip {
+            .Some(ip) => if s.is_ip_only { "SSH ${fw.ip_text(ip)}" } else { "SSH ${s.host} (${fw.ip_text(ip)})" }
+            .None => "SSH ${s.host}"
+        }
+        out.push(Item { kind: .Allow, what, who: who_of(s.app) })
+    }
+    for pa in p.pinned_allows {
+        out.push(Item { kind: .Allow, what: "${pa.host}:${pa.port} (${fw.ip_text(pa.ip)})", who: who_of(pa.app) })
+    }
+    for l in p.locals { out.push(Item { kind: .Local, what: "Port ${l.port}", who: who_of(l.app) }) }
+    out
+}

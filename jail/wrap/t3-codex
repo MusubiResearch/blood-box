@@ -1,0 +1,6 @@
+#!/bin/sh
+# Blood Security Box: codex for T3 Code, inside the Blood Firewall box. bloodfw-setup --t3 notes which
+# program T3 Code used before; without that note the first codex on PATH is used.
+note="$HOME/.config/bloodfw/t3-codex-real"
+if [ -z "${BLOODFW_REAL:-}" ] && [ -r "$note" ]; then real=$(head -n 1 "$note"); [ ! -x "$real" ] || export BLOODFW_REAL="$real"; fi
+exec "$(dirname "$0")/codex" "$@"

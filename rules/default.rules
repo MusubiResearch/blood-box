@@ -1,0 +1,48 @@
+# Blood Firewall starter rules (2026-12-29).
+# Formats:
+#   allow|deny <app|*> <host|*.suffix>
+#   allow <app|*> <private_ip> <port>   # open one port on a private IP (old 3-field form opens all ports with a warning)
+#   allow <app> <name> <ip> <port>      # open one service on a named device, pinned to its address
+#   device <app> <full_name> <ip>       # one approved device (written by `bloodfw allow-device`): SSH only, by full
+#                                       # name, short name and address. `device <app> <ip>` when it has no name
+#   ssh <app> <name> <ip>               # open SSH (port 22) for one app to one named device, pinned to its address
+#   ssh <app> <ip>                      # open SSH (port 22) for one app to a bare Tailscale or LAN address
+#   ssh <app> <name>                    # open SSH (port 22) for one app to a public host (e.g. github.com)
+#   local <app|*> <port>                # open one port on this computer's loopback (localhost / 127.0.0.1 / ::1)
+#   mode <app|*> <shield|strict|offline|off>
+#   no-blocklist                        # required if the file has no deny rules (private addresses stay closed)
+# Warning for ssh rules: this lets the agent run commands on that device with your login,
+# and Blood Firewall cannot see inside SSH. Use `bloodfw devices`, `bloodfw allow-device APP DEVICE`,
+# and `bloodfw remove-device APP DEVICE` to manage Tailscale devices.
+# A final dot and letter case are ignored in hostnames.
+# Modes:
+#   shield  internet works, telemetry hosts and private addresses blocked (default)
+#   strict  only allowed hosts
+#   offline no network
+#   off     firewall off for this app (permits private and denied addresses)
+# Deny always wins over local and allow in shield and strict.
+# The gate refuses to start if this file is missing, unreadable, empty, invalid, or has no deny rules without no-blocklist.
+mode * shield
+
+# Model APIs
+allow claude api.anthropic.com
+
+# Telemetry-only hosts. Sources: code.claude.com/docs/en/data-usage (Datadog US5),
+# forum.cursor.com/t/cursor-connects-to-multiple-undocumented-domains/162860 (metrics.cursor.sh),
+# code.visualstudio.com/docs/configure/telemetry + mitmproxy test (mobile.events.data.microsoft.com),
+# ai-heartland.com/tool/gemini-cli-telemetry (Clearcut on play.googleapis.com).
+deny * http-intake.logs.us5.datadoghq.com
+deny * browser-intake-us5-datadoghq.com
+deny * metrics.cursor.sh
+deny * mobile.events.data.microsoft.com
+deny gemini play.googleapis.com
+
+# Codex CLI: Statsig metrics (ab.chatgpt.com/otlp/v1/metrics, on by default in release builds) and feature-flag fetches.
+# Sources: github.com/openai/codex/issues/12188 (OpenAI: "ab.chatgpt.com is indeed Statsig"),
+# github.com/millZach/ai-agent-telemetry-audit/blob/main/audits/codex.md, github.com/openai/codex/issues/40402.
+# Tested 2026-12-29: Codex still answers with this host blocked.
+deny codex ab.chatgpt.com
+
+# T3 Code talks to its agents over 127.0.0.1:3773. Other loopback/LAN addresses are closed unless a rule opens them.
+local claude 3773
+local codex 3773

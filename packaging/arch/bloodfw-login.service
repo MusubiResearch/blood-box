@@ -1,0 +1,11 @@
+[Unit]
+Description=Blood Firewall GitHub login door
+PartOf=bloodfw-gate.service
+Before=bloodfw-gate.service
+
+[Service]
+ExecStart=/usr/lib/blood-security-box/bin/bloodfw-login
+Restart=on-failure
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0

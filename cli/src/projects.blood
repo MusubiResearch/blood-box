@@ -1,0 +1,516 @@
+/// Project approvals (`~/.config/bloodfw/projects`), tool folders (`~/.config/bloodfw/tools`),
+/// symlink re-verification, forbidden path checks, and Git worktree detection.
+namespace bloodfw
+
+pub fn projects_path() -> str needs { std.sys.Env } { "${home()}/.config/bloodfw/projects" }
+pub fn tools_path() -> str needs { std.sys.Env } { "${home()}/.config/bloodfw/tools" }
+
+pub struct ProjectApproval {
+    pub app: str,
+    pub path: str,
+}
+
+/// Escapes backslash, tab, newline, and carriage return so any UTF-8 path fits safely on one line.
+pub fn escape_path_field(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92 { out.push_str("\\\\") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reverses `escape_path_field`.
+pub fn unescape_path_field(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92 && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 92 { out.push_byte(92); i += 2; continue }
+            if n == 116 { out.push_byte(9); i += 2; continue }
+            if n == 110 { out.push_byte(10); i += 2; continue }
+            if n == 114 { out.push_byte(13); i += 2; continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses `~/.config/bloodfw/projects`. Format: `APP\tESCAPED_PATH`.
+pub fn parse_projects(text: str) -> Vec<ProjectApproval> {
+    let out: Vec<ProjectApproval> = []
+    for raw in text.lines() {
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let tab = raw.find("\t") catch { NotFound => continue }
+        let app_v: view str = raw[0..tab]
+        let path_v: view str = raw[tab + 1..raw.len()]
+        let app = app_v.to_owned().trim()
+        let path = unescape_path_field(path_v.to_owned())
+        if !app.is_empty() && path.starts_with("/") {
+            out.push(ProjectApproval { app, path })
+        }
+    }
+    out
+}
+
+/// Serializes project approvals back to file text.
+pub fn format_projects(items: Vec<ProjectApproval>) -> str {
+    let out = ""
+    for item in items {
+        out.push("${item.app}\t${escape_path_field(item.path)}\n")
+    }
+    out
+}
+
+/// Parses `~/.config/bloodfw/tools` (one escaped path per line).
+pub fn parse_tools(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let p = unescape_path_field(raw)
+        if p.starts_with("/") && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+pub fn format_tools(items: Vec<str>) -> str {
+    let out = ""
+    for p in items { out.push("${escape_path_field(p)}\n") }
+    out
+}
+
+/// True when `child` is equal to `parent` or strictly inside `parent`. Both must be canonical absolute paths.
+pub fn is_same_or_inside(child: str, parent: str) -> bool {
+    if child == parent { return true }
+    if parent == "/" { return child.starts_with("/") }
+    child.starts_with("$parent/")
+}
+
+/// True when `canon` is a hidden folder directly inside `real_home` (`~/.anything`) or inside one.
+pub fn is_hidden_in_home(canon: str, real_home: str) -> bool {
+    let prefix = if real_home == "/" { "/" } else { "$real_home/" }
+    if !canon.starts_with(prefix) { return false }
+    let rest: view str = canon[prefix.len()..canon.len()]
+    rest.starts_with(".")
+}
+
+pub struct HostPaths {
+    pub real_home: str,
+    pub rdir: str,
+    pub bin_dir: str,
+    /// Where the firewall's own files and the files that run outside the box really are, when a link leads
+    /// there (a settings folder kept in a dotfiles folder, for example).
+    pub real: Vec<str> = [],
+}
+
+/// The paths above, with links followed.
+pub fn host_paths(real_home: str) -> HostPaths needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let kept: Vec<str> = [
+        "$real_home/.config/bloodfw", "$real_home/.local/state/bloodfw", "$real_home/.local/share/bloodfw", sock_dir(),
+        projects_path(), tools_path(), rules_path(),
+        "$real_home/.config/gh", "$real_home/.config/gh/hosts.yml", "$real_home/.config/gh/config.yml",
+        "$real_home/.config/systemd/user/bloodfw-login.service",
+        "$real_home/.config/systemd/user", "$real_home/.config/systemd/user/bloodfw-gate.service", "$real_home/.local/bin",
+        "$real_home/.bashrc", "$real_home/.bash_profile", "$real_home/.profile", "$real_home/.zshrc", "$real_home/.zprofile", "$real_home/.zshenv",
+        "$real_home/.config/fish", "$real_home/.config/fish/config.fish", "$real_home/.config/environment.d", "$real_home/.ssh", "$real_home/.gnupg",
+    ]
+    for app in fw.known_apps() { kept.push("$real_home/.local/share/bloodfw/homes/$app") }
+    let real: Vec<str> = []
+    for k in kept {
+        if (try std.sys.Fs.resolve(k)).ok() is .Some(r) { if r != k && !real.contains(r) { real.push(r) } }
+    }
+    HostPaths { real_home: real_home.clone(), rdir: sock_dir(), bin_dir: self_bin_dir(), real }
+}
+
+/// True when approving `canon` would expose something that must never be inside an agent's box.
+/// Refuses `/`, `$HOME` (or any parent of `$HOME`), every hidden folder directly in `$HOME` (`~/.anything`)
+/// and anything inside it, the folder holding the running `bloodfw` programs, firewall config/state/share/runtime
+/// dirs, other agents' homes, and system roots (`/etc`, `/run`, `/var`, `/proc`, `/sys`, `/dev`, `/root`, `/boot`).
+pub fn check_project_forbidden(canon: str, host: HostPaths) -> Option<str> {
+    if !canon.starts_with("/") { return .Some("path must be absolute") }
+    if canon == "/" { return .Some("cannot approve the root folder /") }
+    if is_same_or_inside(host.real_home, canon) {
+        return .Some("cannot approve your home folder or a parent of it (${host.real_home})")
+    }
+    if is_hidden_in_home(canon, host.real_home) {
+        return .Some("cannot approve a hidden folder inside your home ($canon); files there are used outside the box — move the project to a normal folder first")
+    }
+    if !host.bin_dir.is_empty() && (is_same_or_inside(host.bin_dir, canon) || is_same_or_inside(canon, host.bin_dir)) {
+        return .Some("cannot approve the folder holding the Blood Firewall programs (${host.bin_dir})")
+    }
+    let fw_dirs: Vec<str> = [
+        "${host.real_home}/.config/bloodfw",
+        "${host.real_home}/.local/state/bloodfw",
+        "${host.real_home}/.local/share/bloodfw",
+        host.rdir.clone(),
+    ]
+    for d in fw_dirs {
+        if !d.is_empty() && (is_same_or_inside(d, canon) || is_same_or_inside(canon, d)) {
+            return .Some("cannot approve a folder that is or contains Blood Firewall files or another agent's home ($d)")
+        }
+    }
+    for d in host.real {
+        if is_same_or_inside(d, canon) || is_same_or_inside(canon, d) {
+            return .Some("cannot approve this folder: your home links to $d, which holds firewall files or files that run outside the box")
+        }
+    }
+    let sys_dirs: Vec<str> = ["/etc", "/run", "/var", "/proc", "/sys", "/dev", "/root", "/boot"]
+    for d in sys_dirs {
+        if is_same_or_inside(d, canon) || is_same_or_inside(canon, d) {
+            return .Some("cannot approve system folder $d")
+        }
+    }
+    .None
+}
+
+/// True when `canon` is a broad parent folder (e.g. `/mnt`, `/mnt/projects`, `/tmp`) worth warning about.
+pub fn is_broad_folder(canon: str) -> bool {
+    let slashes: u64 = 0
+    for i in 0..canon.len() {
+        if canon.byte(i) == 47 { slashes += 1 }
+    }
+    slashes <= 2
+}
+
+/// Resolves `folder` following all symlinks, and confirms it is an existing directory.
+pub fn resolve_dir(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let canon = try { std.sys.Fs.resolve(folder)? } catch { std.sys.IoError { .. } => return .None }
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(canon))? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir { return .None }
+    .Some(canon)
+}
+
+/// Returns the resolved directory holding the running `bloodfw` executable.
+pub fn self_bin_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    if me.is_empty() { return "" }
+    let par = std.path.parent(me) ?? ""
+    if par.is_empty() { return "" }
+    (try std.sys.Fs.resolve(par)).ok() ?? par
+}
+
+/// Opens a directory WITHOUT following a final symlink (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, inheritable
+/// for `bwrap --bind-fd` / `--ro-bind-fd`), verifies via `/proc/self/fd/N` that the opened inode's real path
+/// matches `expected`, and returns the raw fd number. On any mismatch or error, closes the fd and fails.
+pub fn open_verified_dir_fd(expected: str) -> Result<i32, str> needs { std.sys.Fs, std.os.Libc } {
+    open_verified_fd(expected, true)
+}
+
+/// The same for a file when `dir` is false.
+pub fn open_verified_fd(expected: str, dir: bool) -> Result<i32, str> needs { std.sys.Fs, std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | (if dir { std.os.o_directory() } else { 0i32 })
+    let raw = try { std.os.Libc.open(expected, flags, 0u32)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP { return .Err("folder $expected is now a symlink; refusing it") }
+            if code == std.os.ENOENT { return .Err("folder is missing: $expected") }
+            if code == std.os.ENOTDIR { return .Err("path is no longer a directory: $expected") }
+            return .Err("cannot open folder $expected (errno $code)")
+        }
+    }
+    let actual = try { std.sys.Fs.read_link("/proc/self/fd/$raw")? } catch {
+        std.sys.IoError { .. } => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            return .Err("cannot verify opened folder $expected")
+        }
+    }
+    if actual != expected {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return .Err("folder $expected now resolves to $actual; refusing it")
+    }
+    .Ok(raw)
+}
+
+/// Opens and verifies an approved project directory, returning an inheritable fd for `bwrap --bind-fd`.
+/// Refuses if the folder is missing, is a symlink, resolves elsewhere, or is forbidden.
+pub fn open_approved_project_fd(saved: str, host: HostPaths) -> Result<i32, str> needs { std.sys.Fs, std.os.Libc } {
+    if check_project_forbidden(saved, host) is .Some(why) {
+        return .Err("approved folder $saved is no longer allowed: $why")
+    }
+    open_verified_dir_fd(saved)
+}
+
+/// Reads `~/.config/bloodfw/projects` (empty list if missing).
+pub fn load_projects() -> Vec<ProjectApproval> needs { std.sys.Env, std.sys.Fs } {
+    let path = projects_path()
+    let text = std.sys.Fs.read_text(path) ?? ""
+    parse_projects(text)
+}
+
+/// Reads `~/.config/bloodfw/tools` (empty list if missing).
+pub fn load_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = tools_path()
+    let text = std.sys.Fs.read_text(path) ?? ""
+    parse_tools(text)
+}
+
+/// Locked atomic update for `~/.config/bloodfw/projects`.
+/// `add == true` adds `(app, canon)` if absent; `add == false` removes it.
+/// Returns (exit_code, changed).
+pub fn mutate_projects_file(app: str, canon: str, add: bool) -> (u8, bool) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let path = projects_path()
+    let dir = std.path.parent(path) ?? "${home()}/.config/bloodfw"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        say("bloodfw: cannot create config directory ($dir); nothing changed")
+        return (1, false)
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if !add { return (0, false) }
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())).is_err() {
+            say("bloodfw: cannot create projects file ($path); nothing changed")
+            return (1, false)
+        }
+    }
+    for _ in 0..8 {
+        let lfd = try { std.sys.Fs.open(path, .Read)? } catch {
+            std.sys.IoError { .. } => { say("bloodfw: cannot read projects file ($path); nothing changed"); return (1, false) }
+        }
+        defer std.sys.Fs.close_quiet(move lfd)
+        let locked: Option<std.sys.IoKind> = try { std.sys.Fs.lock(lfd, .Exclusive)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        if locked is .Some(kind) {
+            if kind == .WouldBlock { say("bloodfw: conflict: another program is changing the projects file ($path); nothing changed") }
+            else { say("bloodfw: cannot lock projects file ($path); nothing changed") }
+            return (1, false)
+        }
+        defer { let _ = try std.sys.Fs.lock(lfd, .Unlock) }
+        let fd_ino: Option<u64> = try { .Some(std.sys.Fs.stat_fd(lfd)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let path_ino: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fi) = fd_ino else { say("bloodfw: cannot stat projects file ($path); nothing changed"); return (1, false) }
+        let .Some(pi) = path_ino else { say("bloodfw: projects file disappeared ($path); nothing changed"); return (1, false) }
+        if fi != pi { continue }
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => { say("bloodfw: cannot read projects file ($path); nothing changed"); return (1, false) }
+            std.Malformed { .. } => { say("bloodfw: projects file is not valid UTF-8 ($path); nothing changed"); return (1, false) }
+        }
+        let items = parse_projects(text)
+        let next: Vec<ProjectApproval> = []
+        let found = false
+        for it in items {
+            if it.app == app && it.path == canon {
+                found = true
+                if add { next.push(ProjectApproval { app: it.app.clone(), path: it.path.clone() }) }
+            } else {
+                next.push(ProjectApproval { app: it.app.clone(), path: it.path.clone() })
+            }
+        }
+        if add && !found {
+            next.push(ProjectApproval { app: app.clone(), path: canon.clone() })
+        }
+        let changed = (add && !found) || (!add && found)
+        if changed {
+            let out = format_projects(next)
+            let wrote = (try std.sys.Fs.write_atomic(path, std.bytes.of_str(out).view_of())).is_ok()
+            if !wrote { say("bloodfw: cannot write $path"); return (1, false) }
+        }
+        return (0, changed)
+    }
+    say("bloodfw: conflict: projects file kept changing ($path); nothing changed")
+    (1, false)
+}
+
+/// Locked atomic save for `~/.config/bloodfw/tools` (merges new entries).
+pub fn save_tools_file(new_tools: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let path = tools_path()
+    let dir = std.path.parent(path) ?? "${home()}/.config/bloodfw"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        say("bloodfw: cannot create config directory ($dir)")
+        return 1
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())).is_err() {
+            say("bloodfw: cannot create tools file ($path)")
+            return 1
+        }
+    }
+    for _ in 0..8 {
+        let lfd = try { std.sys.Fs.open(path, .Read)? } catch {
+            std.sys.IoError { .. } => { say("bloodfw: cannot read tools file ($path)"); return 1 }
+        }
+        defer std.sys.Fs.close_quiet(move lfd)
+        let locked: Option<std.sys.IoKind> = try { std.sys.Fs.lock(lfd, .Exclusive)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        if locked is .Some(_) { say("bloodfw: cannot lock tools file ($path)"); return 1 }
+        defer { let _ = try std.sys.Fs.lock(lfd, .Unlock) }
+        let fd_ino: Option<u64> = try { .Some(std.sys.Fs.stat_fd(lfd)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let path_ino: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.inode) } catch { std.sys.IoError { .. } => .None }
+        let .Some(fi) = fd_ino else { return 1 }
+        let .Some(pi) = path_ino else { return 1 }
+        if fi != pi { continue }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let existing = parse_tools(text)
+        for t in new_tools {
+            if !existing.contains(t) { existing.push(t.clone()) }
+        }
+        let wrote = (try std.sys.Fs.write_atomic(path, std.bytes.of_str(format_tools(existing)).view_of())).is_ok()
+        if !wrote { say("bloodfw: cannot write $path"); return 1 }
+        return 0
+    }
+    1
+}
+
+/// Checks whether a folder is a Git worktree or uses an external `.git` file whose target
+/// lies outside the approved folders. Returns missing git directories to report to the user.
+pub fn missing_external_git_dirs(folder: str, approved: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let dot_git = "$folder/.git"
+    let st = try { std.sys.Fs.stat(dot_git)? } catch { std.sys.IoError { .. } => return missing }
+    if st.kind != .File { return missing }
+    let text = try { std.sys.Fs.read_text(dot_git)? } catch {
+        std.sys.IoError { .. } => return missing
+        std.Malformed { .. } => return missing
+    }
+    let gitdir_raw = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("gitdir:") {
+            let rest: view str = t[7..t.len()]
+            gitdir_raw = rest.to_owned().trim()
+            break
+        }
+    }
+    if gitdir_raw.is_empty() { return missing }
+    let target_raw = if gitdir_raw.starts_with("/") { gitdir_raw } else { "$folder/$gitdir_raw" }
+    let target = (try std.sys.Fs.resolve(target_raw)).ok() ?? target_raw
+    let covered = for a in approved { if is_same_or_inside(target, a) { break true } } else { false }
+    if !covered { missing.push(target.clone()) }
+    // Also check commondir (Git worktrees point to .git/worktrees/<name>, whose commondir is ../..)
+    let common_file = "$target/commondir"
+    if (try std.sys.Fs.read_text(common_file)).ok() is .Some(ctext) {
+        let rel = ctext.trim()
+        if !rel.is_empty() {
+            let craw = if rel.starts_with("/") { rel } else { "$target/$rel" }
+            let cdir = (try std.sys.Fs.resolve(craw)).ok() ?? craw
+            let c_covered = for a in approved { if is_same_or_inside(cdir, a) { break true } } else { false }
+            if !c_covered && !missing.contains(cdir) { missing.push(cdir) }
+        }
+    }
+    missing
+}
+
+/// An absolute path without `.`, `..`, double or final slashes. Looks at nothing on disk.
+pub fn plain_path(p: str) -> str {
+    let parts: Vec<str> = []
+    for part in p.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = (try parts.pop()).ok() } else { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+pub fn allow_project_cmd(app: str, folder: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if in_box() {
+        say("bloodfw: refused: 'bloodfw allow-project' cannot run inside the Blood Firewall box")
+        return 1
+    }
+    if !fw.is_known_app(app) {
+        say("bloodfw: unknown app '$app' (known apps: claude, codex, gemini, cursor-agent, grok)")
+        return 2
+    }
+    let .Some(canon) = resolve_dir(folder) else {
+        say("bloodfw: folder does not exist or is not a directory: $folder")
+        return 1
+    }
+    let real_home = (try std.sys.Fs.resolve(home())).ok() ?? home()
+    let host = host_paths(real_home)
+    if check_project_forbidden(canon, host) is .Some(why) {
+        say("bloodfw: refused: $why; nothing changed")
+        return 1
+    }
+    if is_broad_folder(canon) {
+        say("Warning: $canon is a broad folder; $app will be able to read and write everything inside it.")
+    }
+    let (rc, changed) = mutate_projects_file(app, canon, true)
+    if rc != 0 { return rc }
+    if changed { say("Allowed $app to access $canon") }
+    else { say("$app already has access to $canon; nothing changed") }
+    0
+}
+
+pub fn remove_project_cmd(app: str, folder: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if in_box() {
+        say("bloodfw: refused: 'bloodfw remove-project' cannot run inside the Blood Firewall box")
+        return 1
+    }
+    if !fw.is_known_app(app) {
+        say("bloodfw: unknown app '$app' (known apps: claude, codex, gemini, cursor-agent, grok)")
+        return 2
+    }
+    // The approval is for the path as it was saved. That folder may be gone or a link to somewhere else by now, so
+    // look for the name as written first, and follow links only when that is not on the list.
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
+    let written = plain_path(if folder.starts_with("/") { folder } else { "$cwd/$folder" })
+    let saved = for it in load_projects() { if it.app == app && it.path == written { break true } } else { false }
+    let target = if saved { written } else { resolve_dir(folder) ?? written }
+    let (rc, changed) = mutate_projects_file(app, target, false)
+    if rc != 0 { return rc }
+    if changed { say("Removed $app access to $target") }
+    else {
+        say("$app did not have access to $target; nothing changed. See the list with: bloodfw projects")
+        return 1
+    }
+    0
+}
+
+pub fn projects_cmd() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if in_box() {
+        say("bloodfw: refused: 'bloodfw projects' cannot run inside the Blood Firewall box")
+        return 1
+    }
+    let items = load_projects()
+    if items.len() == 0 {
+        say("No approved project folders. Add one with: bloodfw allow-project APP FOLDER")
+        return 0
+    }
+    say("Approved project folders")
+    for it in items {
+        say("  ${it.app}: ${it.path}")
+    }
+    0
+}
+
+test "plain_path tidies a path without looking at the disk" {
+    assert plain_path("/a//b/./c/../d/") == "/a/b/d"
+    assert plain_path("/../..") == "/"
+}
+
+test "projects file format roundtrips spaces, tabs, backslashes and unicode" {
+    let items: Vec<ProjectApproval> = [
+        ProjectApproval { app: "claude", path: "/mnt/work/my project" },
+        ProjectApproval { app: "codex", path: "/mnt/work/a\tb\\c" },
+    ]
+    let text = format_projects(items)
+    let got = parse_projects(text)
+    assert got.len() == 2
+    assert got[0].app == "claude" && got[0].path == "/mnt/work/my project"
+    assert got[1].app == "codex" && got[1].path == "/mnt/work/a\tb\\c"
+}
+
+test "forbidden project paths refuse home, hidden home folders, bin dir, firewall files, and system dirs" {
+    let host = HostPaths { real_home: "/home/demo", rdir: "/run/user/1000/bloodfw", bin_dir: "/usr/lib/blood-security-box/bin" }
+    assert check_project_forbidden("/", host).is_some()
+    assert check_project_forbidden("/home", host).is_some()
+    assert check_project_forbidden("/home/demo", host).is_some()
+    assert check_project_forbidden("/home/demo/.config/bloodfw", host).is_some()
+    assert check_project_forbidden("/home/demo/.local/share/bloodfw/homes/codex", host).is_some()
+    assert check_project_forbidden("/home/demo/.local/share", host).is_some()
+    assert check_project_forbidden("/home/demo/.ssh", host).is_some()
+    assert check_project_forbidden("/home/demo/.my-hidden-proj", host).is_some()
+    assert check_project_forbidden("/home/demo/.my-hidden-proj/sub", host).is_some()
+    assert check_project_forbidden("/usr/lib/blood-security-box/bin", host).is_some()
+    assert check_project_forbidden("/usr/lib/blood-security-box", host).is_some()
+    assert check_project_forbidden("/etc", host).is_some()
+    assert check_project_forbidden("/run/user/1000/bloodfw", host).is_some()
+    // A dotfiles folder that a link in the home leads to is refused, from both sides.
+    let linked = HostPaths { real_home: "/home/demo", rdir: "/run/user/1000/bloodfw", bin_dir: "/usr/lib/blood-security-box/bin", real: ["/home/demo/dotfiles/bloodfw"] }
+    assert check_project_forbidden("/home/demo/dotfiles", linked).is_some()
+    assert check_project_forbidden("/home/demo/dotfiles/bloodfw", linked).is_some()
+    assert check_project_forbidden("/home/demo/other", linked).is_none()
+    // Normal project folders under real home or elsewhere are allowed.
+    assert check_project_forbidden("/home/demo/projects/app", host).is_none()
+    assert check_project_forbidden("/srv/work/demo", host).is_none()
+}

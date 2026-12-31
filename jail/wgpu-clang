@@ -1,0 +1,8 @@
+#!/bin/sh
+# Clang wrapper for building the GUI (Blood pkg/ui) with wgpu-native v29.
+# Put this file next to clang (Blood finds clang's own headers from the wrapper's folder),
+# and install wgpu-native's include/webgpu into /usr/local/include and libwgpu_native.so into /usr/local/lib
+# (Blood refuses package headers from non-system folders like ~/.local).
+cc="$(dirname "$0")/clang"
+case "$1" in -v|--version) exec "$cc" "$@";; esac
+exec "$cc" -DUI_LINUX_HAS_WGPU=1 -L/usr/local/lib -Wl,-rpath,/usr/local/lib "$@"

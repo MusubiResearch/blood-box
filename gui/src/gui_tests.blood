@@ -1,0 +1,630 @@
+namespace fwgui
+
+const RULES: str = "mode * shield\nallow claude api.anthropic.com\ndeny * metrics.example.com\ndeny codex ab.chatgpt.com\nlocal claude 3773\n"
+
+fn snap(rules: str, log: Vec<str>) -> Snapshot {
+    let kept: Vec<str> = []
+    for l in log { kept.push(l.clone()) }
+    Snapshot { gate_up: true, rules: judge(rules), rules_text: rules.clone(), log: kept, log_cut: false, log_ok: true, now: 100000, offset: 0 }
+}
+fn entry(app: str, host: str, verdict: str, reason: str, ts: u64) -> str { "{\"app\":\"$app\",\"host\":\"$host\",\"port\":443,\"verdict\":\"$verdict\",\"reason\":\"$reason\",\"ts\":$ts}" }
+fn with(rules: str, log: Vec<str>) -> Gui { build(snap(rules, log)) }
+
+test "field and num read the gate's JSON line" {
+    let l = "{\"app\":\"codex\",\"host\":\"ab.chatgpt.com\",\"port\":443,\"verdict\":\"deny\",\"reason\":\"rules-shield\",\"ts\":1767052800}"
+    assert field(l, "host") == "ab.chatgpt.com"
+    assert num(l, "ts") == 1767052800
+    assert num(l, "port") == 443
+    assert field(l, "missing") == ""
+}
+test "times read as words, and old ones never look like today" {
+    assert ago(0, 100) == ""
+    assert ago(100, 100) == "now"
+    assert ago(100, 130) == "30s ago"
+    assert ago(100, 100 + 600) == "10m ago"
+    assert ago(100, 100 + 7200) == "2h ago"
+    assert ago(100, 100 + 90000) == "1 day ago"
+    assert ago(100, 100 + 86400 * 3) == "3 days ago"
+    assert midnight(86400 * 3 + 500, 0) == 86400 * 3
+    assert midnight(86400 * 3 + 500, -18000) == 86400 * 2 + 18000
+}
+test "build lists known apps, apps with a mode line and apps only the log knows" {
+    let g = with("no-blocklist\nmode * shield\nmode codex strict\nmode hermes offline\n", [entry("codex", "a.com", "allow", "x", 99000), entry("codex", "b.com", "deny", "y", 99500), "{\"event\":\"rules-loaded\"}", entry("other", "c.com", "allow", "x", 99600)])
+    assert g.rows.len() == 7
+    assert g.rows[1].mode == STRICT && g.rows[1].seen && g.rows[1].last == 99500 && g.rows[1].blocked_today == 1
+    assert g.rows[5].app == "hermes" && g.rows[5].mode == OFFLINE && !g.rows[5].seen
+    assert g.rows[6].app == "other" && g.rows[6].seen
+    assert g.feed.len() == 3 && g.feed[0].host == "c.com"
+    assert g.hits.len() == 1 && g.hits[0].host == "b.com"
+    assert g.blocked_today == 1
+}
+test "repeats merge, and an open entry keeps its key while it grows" {
+    let log: Vec<str> = [entry("claude", "a.com", "allow", "", 1), entry("claude", "a.com", "allow", "", 2), entry("claude", "b.com", "allow", "", 3)]
+    let g = with(RULES, log)
+    assert g.feed.len() == 2 && g.feed[0].host == "b.com" && g.feed[1].count == 2 && g.feed[1].ts == 2
+    log.push(entry("claude", "b.com", "allow", "", 4))
+    let h = with(RULES, log)
+    assert h.feed[0].count == 2 && h.feed[0].key == g.feed[0].key
+}
+test "two apps blocked on one host stay separate" {
+    let g = with(RULES, [entry("codex", "metrics.example.com", "deny", "rules-shield", 99000), entry("claude", "metrics.example.com", "deny", "rules-shield", 99001), entry("codex", "metrics.example.com", "deny", "rules-shield", 99002)])
+    assert g.hits.len() == 2
+    assert g.hits[0].app == "codex" && g.hits[0].count == 2 && g.hits[0].ts == 99002
+    assert g.hits[1].app == "claude" && g.hits[1].count == 1
+}
+test "a cut log that starts today makes the count partial, and says so" {
+    let one: Vec<str> = [entry("codex", "ab.chatgpt.com", "deny", "rules-shield", 99000)]
+    let s = snap(RULES, one)
+    s.log_cut = true
+    let g = build(move s)
+    assert g.partial
+    assert blocked_head(g.blocked_today, g.partial) == "At least 1 connection blocked today"
+    assert row_text(g.rows[1], g.now, g.partial).contains("at least 1 blocked today")
+    assert blocked_head(0, true) == "Nothing blocked in the part of today we can see"
+    // Not cut: the count is whole. Cut, but the oldest line read is from before today: also whole.
+    assert !with(RULES, one).partial
+    let t = snap(RULES, [entry("codex", "a.com", "allow", "", 50), entry("codex", "ab.chatgpt.com", "deny", "rules-shield", 99000)])
+    t.log_cut = true
+    assert !build(move t).partial
+    assert blocked_head(1, false) == "1 connection blocked today"
+    assert blocked_head(3, false) == "3 connections blocked today"
+    assert blocked_head(0, false) == "Nothing blocked today"
+}
+
+// ---------- the gate's published state ----------
+
+fn put_gate_state(age: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let time = (std.sys.Clock.wall().ns / 1000000000).to_u64() - age
+    std.sys.write_text("/a", "{\"v\":1,\"time\":$time,\"apps\":[{\"app\":\"codex\",\"mode\":\"strict\"},{\"app\":\"hermes\",\"mode\":\"off\"}]}")?
+}
+test "the window takes running, stopped and the enforced modes from the gate's state" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.write_text("/r", "no-blocklist\nmode * shield\nmode codex offline\n")?
+        put_gate_state(0)?
+        let g = open_gui()
+        assert g.gate_up && g.rows[1].mode == STRICT && g.rows[5].app == "hermes"
+        // Older rules: the file is gone, the gate still enforces what it had, and says so here too.
+        std.sys.Fs.remove("/r")?
+        reload(mut g)
+        assert g.gate_up && g.told && g.rows[1].mode == STRICT && g.rules is .Missing
+        assert banner(g).head == "The rules file is missing" && banner(g).text.contains("last rules")
+        put_gate_state(6)?
+        reload(mut g)
+        assert !g.gate_up && state_of(g) == .Stopped
+    }
+}
+test "the window explains every new reason and says what Offline does" {
+    for (code, title) in [("not-tls", "Not an encrypted connection"), ("bad-tls", "Broken connection start"), ("hello-too-large", "Connection start too large"), ("mode-offline", "Closed by Offline"), ("timeout", "Never finished starting"), ("too-many", "Too many connections"), ("ip-needs-rule", "Bare IP address")] {
+        assert ex(RULES, "codex", "8.8.8.8", "deny", code).title == title
+    }
+    assert ex(RULES, "codex", "8.8.8.8", "deny", "ip-needs-rule").lines[0] == "allow codex 8.8.8.8 443"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/r", RULES)?
+        put_gate_state(0)?
+        let g = open_gui()
+        g.page = PAGE_MODE
+        g.app = "claude"
+        g.draft = OFFLINE
+        apply(mut g)
+        assert g.note.contains("close within two seconds")
+    }
+}
+
+test "an unreadable gate and older rules are never shown as filtering or as stopped" {
+    let g = with(RULES, [entry("codex", "a.com", "allow", "", 99000)])
+    g.gate_error = "bad rules file, line 1"
+    assert state_of(g) == .Behind && banner(g).tone != .Ok && banner(g).head == "The firewall still uses older rules"
+    g.gate_error = ""
+    g.gate_up = false
+    g.alive = true
+    assert state_of(g) == .Silent && !stopped(g) && banner(g).text.contains("may have internet") && banner(g).code == "bloodfw-setup --restart"
+}
+
+// ---------- SPEC section 3 ----------
+
+test "status: every row, first match wins" {
+    assert status(false, .Broken { line: 7 }, Apps { any_off: true, any_seen: true }) == .StoppedBroken { line: 7 }
+    assert status(false, .Good, Apps { any_off: true, any_seen: true }) == .Stopped
+    assert status(false, .Missing, Apps { any_off: false, any_seen: true }) == .Stopped
+    assert status(true, .Missing, Apps { any_off: true, any_seen: true }) == .Missing
+    assert status(true, .Unreadable, Apps { any_off: true, any_seen: true }) == .Unreadable
+    assert status(true, .Broken { line: 7 }, Apps { any_off: true, any_seen: true }) == .Broken { line: 7 }
+    assert status(true, .Good, Apps { any_off: true, any_seen: false }) == .AppOff
+    assert status(true, .Good, Apps { any_off: false, any_seen: false }) == .NoApp
+    assert status(true, .Good, Apps { any_off: false, any_seen: true }) == .Normal
+}
+test "banner: headline and next step for every state" {
+    let g = with(RULES, [entry("codex", "a.com", "allow", "", 99000)])
+    g.rules_path = "/r"
+    assert banner(g).head == "Filtering is on" && banner(g).next == ""
+    g.rules = .Missing
+    assert banner(g).head == "The rules file is missing" && banner(g).code == "/r" && banner(g).next.contains("put this file back")
+    g.rules = .Unreadable
+    assert banner(g).head == "The rules file cannot be read" && banner(g).code == "/r"
+    g.rules = .Broken { line: 7 }
+    assert banner(g).head == "The rules file has a mistake" && banner(g).line == 7 && banner(g).next.contains("fix line 7")
+    g.gate_up = false
+    assert banner(g).head == "The firewall is stopped" && banner(g).line == 7 && banner(g).code == START && banner(g).text.contains("line 7")
+    g.rules = .Missing
+    assert banner(g).head == "The firewall is stopped" && banner(g).text.contains("The rules file is missing too. Put it back first.")
+    g.rules = .Good
+    assert banner(g).next == "Next: start it. Type this in a terminal:" && banner(g).code == START
+    let empty: Vec<str> = []
+    let f = with(RULES, empty)
+    assert banner(f).head == "Ready, but no app has used it yet" && banner(f).code == "bloodfw run claude"
+}
+test "banner: apps that are Off, and when other apps are still filtered" {
+    let log: Vec<str> = [entry("codex", "a.com", "allow", "", 99000)]
+    let one = banner(with("no-blocklist\nmode codex off\n", log))
+    assert one.head == "Codex is not filtered" && one.text.contains("Other apps") && one.next.contains("open Codex below")
+    assert banner(with("no-blocklist\nmode codex off\nmode claude off\n", log)).head == "Claude Code and Codex are not filtered"
+    let all = banner(with("no-blocklist\nmode * off\n", log))
+    assert all.head == "5 apps are not filtered" && !all.text.contains("Other apps") && all.chip == "Filtering off"
+    // Off by default with one exception: an app that is not listed would still be unfiltered.
+    assert !banner(with("no-blocklist\nmode * off\nmode codex shield\n", log)).text.contains("Other apps")
+}
+test "an unreadable log is not called unused" {
+    let empty: Vec<str> = []
+    let s = snap(RULES, empty)
+    s.log_ok = false
+    assert state_of(build(move s)) == .Normal
+}
+
+// ---------- SPEC section 4 ----------
+
+test "mode facts come from the rules, and Strict differs per app" {
+    let p = fw.parse_rules(RULES)?
+    assert mode_fact(p, "claude", SHIELD).starts_with("1 address is blocked for Claude Code.")
+    assert mode_fact(p, "codex", SHIELD).starts_with("2 addresses are blocked for Codex.")
+    assert mode_fact(p, "claude", STRICT) == "1 address is allowed: api.anthropic.com. Features that need others will stop working."
+    assert mode_fact(p, "codex", STRICT) == "You have not allowed any address for Codex, so it will not reach the internet."
+    // An allowed address that a deny rule also covers does not work, so it does not count.
+    let q = fw.parse_rules("allow codex a.x.com\ndeny * *.x.com\n")?
+    assert mode_fact(q, "codex", STRICT).starts_with("You have not allowed any address")
+}
+
+/// The file's number. An atomic write puts a new file in place, so this moves on with every write.
+fn at(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.inode }
+fn open_gui() -> Gui needs { std.sys.Fs, std.sys.Clock } {
+    let g = build(read_snapshot("/r", "/l", "/a"))
+    g.rules_path = "/r"
+    g.log_path = "/l"
+    g.state_path = "/a"
+    g
+}
+/// Put the window on Codex's mode page with Strict picked, as it is when the file goes bad under it.
+fn pick_strict(mut g: Gui) { g.page = PAGE_MODE; g.app = "codex"; g.draft = STRICT }
+
+test "a missing rules file: applying a mode writes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let g = open_gui()
+        assert g.rules is .Missing
+        pick_strict(mut g)
+        apply(mut g)
+        assert !std.sys.Fs.exists("/r")?
+        assert g.note_bad && g.note.contains("Nothing changed") && g.note.contains("Put the rules file back first") && g.page == PAGE_MODE
+    }
+}
+test "an unreadable or broken rules file: applying a mode writes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let junk: [u8; 3] = [255, 254, 10]
+        std.sys.Fs.write_atomic("/r", junk)?
+        let g = open_gui()
+        assert g.rules is .Unreadable
+        let before = at("/r")?
+        pick_strict(mut g)
+        apply(mut g)
+        assert at("/r")? == before && g.note_bad && g.page == PAGE_MODE
+        std.sys.write_text("/r", "mode * shield\nnonsense\n")?
+        reload(mut g)
+        assert g.rules == .Broken { line: 2 }
+        let then = at("/r")?
+        apply(mut g)
+        assert at("/r")? == then && g.note_bad && g.note.contains("Fix line 2") && std.sys.Fs.read_text("/r")? == "mode * shield\nnonsense\n"
+    }
+}
+test "a failed save says so, stays on the page and leaves the file alone" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/r", RULES)?
+        let g = open_gui()
+        pick_strict(mut g)
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        apply(mut g)
+        assert g.note_bad && g.note.starts_with("Could not save. Nothing changed.") && g.page == PAGE_MODE
+        assert std.sys.Fs.read_text("/r")? == RULES
+    }
+}
+
+// ---------- SPEC section 5 ----------
+
+fn ex(rules: str, app: str, host: str, verdict: str, reason: str) -> Why {
+    let g = with(rules, [entry(app, host, verdict, reason, 99000)])
+    explain(g, g.feed[0])
+}
+test "reasons: rules-shield and rules-strict against today's rules" {
+    let own = ex(RULES, "codex", "ab.chatgpt.com", "deny", "rules-shield")
+    assert own.title == "On your block list" && own.lines.len() == 1 && own.lines[0] == "deny codex ab.chatgpt.com"
+    assert !own.detail.contains("every app") && own.detail.contains("today's rules")
+    let star = ex(RULES, "codex", "metrics.example.com", "deny", "rules-strict")
+    assert star.title == "On your block list" && star.detail.contains("This line blocks it for every app.")
+    let two = ex("deny * x.com\ndeny codex *.x.com\n", "codex", "x.com", "deny", "rules-shield")
+    assert two.lines.len() == 2 && two.todo.contains("these lines")
+    let lan = ex(RULES, "codex", "192.168.1.1", "deny", "rules-shield")
+    assert lan.title == "Private address" && lan.lines.len() == 0
+    assert ex(RULES, "codex", "10.0.0.1", "deny", "rules-strict").title == "Private address"
+    let strict = ex(RULES, "codex", "files.example.com", "deny", "rules-strict")
+    assert strict.title == "Not on the allowed list" && strict.lines[0] == "allow codex files.example.com"
+    let gone = ex(RULES, "codex", "files.example.com", "deny", "rules-shield")
+    assert gone.title == "Blocked by your rules at that time" && gone.lines.len() == 0
+    let now_ok = ex(RULES, "claude", "api.anthropic.com", "deny", "rules-strict")
+    assert now_ok.title == "Blocked by your rules at that time" && now_ok.lines.len() == 0
+}
+test "reasons: every other code" {
+    let off = ex(RULES, "codex", "a.com", "deny", "rules-offline")
+    assert off.title == "App was set to Offline" && off.todo.contains("change the mode for Codex")
+    assert ex(RULES, "codex", "a.com", "deny", "sni-mismatch").title == "Address did not match"
+    assert ex(RULES, "codex", "a.com", "deny", "no-sni").title == "Address could not be checked"
+    assert ex(RULES, "codex", "invalid", "deny", "bad-request").title == "Request could not be read"
+    let other = ex(RULES, "codex", "a.com", "deny", "door-refused")
+    assert other.title == "Blocked" && other.detail == "Reason in the log: door-refused"
+    assert ex(RULES, "codex", "a.com", "allow", "dial-failed").title == "Allowed, but the site did not answer"
+    assert ex(RULES, "codex", "a.com", "allow", "client-closed").title == "Allowed"
+}
+test "reasons: an invalid host, and rules that cannot be used" {
+    assert host_label("invalid") == "Unknown address"
+    let odd = ex(RULES, "codex", "invalid", "deny", "rules-strict")
+    assert odd.lines.len() == 0 && odd.title == "Not a valid address"
+    let broken = ex("nonsense\n", "codex", "a.com", "deny", "rules-strict")
+    assert broken.title == "Blocked by your rules" && broken.lines.len() == 0
+    assert ex("nonsense\n", "codex", "127.0.0.1", "deny", "rules-shield").title == "Private address"
+}
+test "a long host is cut at the start and never wider than its room" {
+    let host = ""
+    for _ in 0..241 { host.push("a") }
+    host.push(".example.com")
+    assert host.len() == 253
+    let widths: Vec<f32> = Vec.filled(253, 7.0)
+    let cut = cut_start(host, widths.view_of(), 7.0, 210.0)
+    assert cut.starts_with("…") && cut.ends_with("aaa.example.com") && cut.len() == 29 + 3
+    assert cut_start("a.com", widths.view_of(), 7.0, 210.0) == "a.com"
+}
+
+// ---------- the window itself, headless ----------
+
+struct Sim { scene: ui.Scene<Msg>, shell: ui.Window, w: f32, h: f32 }
+
+fn sim(w: f32, h: f32) -> Sim {
+    let scene = ui.Scene.open<Msg>(512, w, h)
+    scene.prefer(.Instant)
+    Sim { scene: move scene, shell: ui.Window.headless(.Dark), w, h }
+}
+fn paint(s: Gui, mut v: ui.View<Msg>) { draw(.Main, s, mut v) }
+fn frame(mut m: Sim, g: Gui) { let _ = m.scene.step_with(g, mut m.shell, ui.OutlineText {}, paint) }
+/// Send one input. The messages it causes are collected, run through the real `on`, and any focus move is passed on.
+fn act(mut m: Sim, mut g: Gui, ev: ui.Input) needs { std.sys.Fs, std.sys.Clock } {
+    let got: Vec<Msg> = []
+    m.scene.input_with(mut got, ev, { _q, mut v => draw(.Main, g, mut v) }, { mut q, move msg, move c => q.push(msg); c })
+    for msg in got {
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut g, msg, mut cmds)
+        let to = ui.Id.none()
+        if cmds.pop() is .Some(e) { if e is .Focus { key } { to = key } }
+        let none: Vec<Msg> = []
+        ui.dispatch_with(mut m.scene, mut none, .Tick, { _q, mut v => draw(.Main, g, mut v) }, { mut _q, move _m, move c => if !to.is_none() { c.focus(to) }; c })
+    }
+    frame(mut m, g)
+}
+fn click(mut m: Sim, mut g: Gui, id: ui.Id) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = m.scene.rect_of(id) else { return false }
+    // The whole control must be inside the window, or a keyboard user could not reach it.
+    if r.y < 0.0 || r.y + r.h > m.h || r.x < 0.0 || r.x + r.w > m.w { return false }
+    act(mut m, mut g, .Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    act(mut m, mut g, .Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    true
+}
+fn inside(m: Sim, id: ui.Id) -> bool {
+    let .Some(r) = m.scene.rect_of(id) else { return false }
+    r.y >= 0.0 && r.y + r.h <= m.h && r.x >= 0.0 && r.x + r.w <= m.w && r.h > 0.0
+}
+fn press(mut m: Sim, mut g: Gui, key: ui.KeyIn) needs { std.sys.Fs, std.sys.Clock } { act(mut m, mut g, .Key { key }) }
+fn ctrl(mut m: Sim, mut g: Gui, ch: u32) needs { std.sys.Fs, std.sys.Clock } { act(mut m, mut g, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }) }
+fn tab_id(name: str) -> ui.Id { ui.key("root").child("head").child("top").child("tabs").child(name) }
+
+fn seed() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/r", RULES)?
+    std.sys.write_text("/a", "1")?
+    let log = ""
+    for i in 0..12 { log.push(entry("codex", "h$i.example.com", "deny", "rules-strict", 0)); log.push("\n") }
+    log.push(entry("claude", "api.anthropic.com", "allow", "client-closed", 0))
+    log.push("\n")
+    std.sys.write_text("/l", log)?
+}
+
+test "window: picking a card never writes, applying writes once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        // How far one atomic write moves the file number.
+        std.sys.write_text("/probe", "a")?
+        let p0 = at("/probe")?
+        std.sys.Fs.write_atomic("/probe", std.bytes.of_str("b").view_of())?
+        let p1 = at("/probe")?
+        std.sys.Fs.write_atomic("/probe", std.bytes.of_str("c").view_of())?
+        let one = at("/probe")? - p1
+        assert p1 > p0 && one > 0
+        let g = open_gui()
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        assert g.rows[1].app == "codex"
+        assert click(mut m, mut g, app_id(g, 1))
+        assert g.page == PAGE_MODE && g.app == "codex" && g.draft == SHIELD
+        assert m.scene.focused() == card_id(SHIELD)
+        let before = at("/r")?
+        for c in 0..4 { assert click(mut m, mut g, card_id(3 - c)); assert g.draft == 3 - c }
+        assert click(mut m, mut g, card_id(STRICT))
+        assert at("/r")? == before && std.sys.Fs.read_text("/r")? == RULES
+        std.sys.Fs.write_atomic("/probe", std.bytes.of_str("d").view_of())?
+        let mark = at("/probe")?
+        assert click(mut m, mut g, content_id().child("act").child("apply"))
+        assert at("/r")? - mark == one
+        assert std.sys.Fs.read_text("/r")? == "${RULES}mode codex strict\n"
+        assert g.page == PAGE_HOME && !g.note_bad && g.note.starts_with("Saved: Strict for Codex.")
+        assert m.scene.focused() == app_id(g, 1)
+        // Applying again from Home does nothing.
+        let after = at("/r")?
+        on_msg(mut g, .Apply)
+        assert at("/r")? == after
+    }
+}
+fn on_msg(mut g: Gui, msg: Msg) needs { std.sys.Fs, std.sys.Clock } { let c = ui.Cmds.new<Msg>(); on(mut g, msg, mut c) }
+
+test "window: with unusable rules an app cannot be opened" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        std.sys.Fs.remove("/r")?
+        let g = open_gui()
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        let _ = click(mut m, mut g, app_id(g, 1))
+        on_msg(mut g, .OpenApp { ix: 1 })
+        assert g.page == PAGE_HOME && !std.sys.Fs.exists("/r")?
+    }
+}
+test "window: each tab opens its page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        assert click(mut m, mut g, tab_id("Activity")) && g.page == PAGE_ACTIVITY
+        assert click(mut m, mut g, tab_id("Rules")) && g.page == PAGE_RULES
+        assert click(mut m, mut g, tab_id("Home")) && g.page == PAGE_HOME
+        ctrl(mut m, mut g, '2')
+        assert g.page == PAGE_ACTIVITY
+        ctrl(mut m, mut g, '3')
+        assert g.page == PAGE_RULES
+        ctrl(mut m, mut g, '1')
+        assert g.page == PAGE_HOME
+    }
+}
+fn by_keys(w: f32, h: f32) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    seed()?
+    let g = open_gui()
+    let m = sim(w, h)
+    frame(mut m, g)
+    let want = app_id(g, 1)
+    for _ in 0..12 { if m.scene.focused() != want { press(mut m, mut g, .Tab) } }
+    assert m.scene.focused() == want
+    press(mut m, mut g, .Up)
+    assert m.scene.focused() == app_id(g, 0)
+    press(mut m, mut g, .Down)
+    press(mut m, mut g, .Enter)
+    assert g.page == PAGE_MODE && m.scene.focused() == card_id(SHIELD)
+    press(mut m, mut g, .Down)
+    assert m.scene.focused() == card_id(STRICT) && g.draft == SHIELD
+    press(mut m, mut g, .Escape)
+    assert g.page == PAGE_HOME && m.scene.focused() == want
+    press(mut m, mut g, .Enter)
+    press(mut m, mut g, .Down)
+    press(mut m, mut g, .Space)
+    assert g.draft == STRICT && std.sys.Fs.read_text("/r")? == RULES
+    let go_id = content_id().child("act").child("apply")
+    for _ in 0..12 { if m.scene.focused() != go_id { press(mut m, mut g, .Tab) } }
+    assert m.scene.focused() == go_id
+    press(mut m, mut g, .Enter)
+    assert std.sys.Fs.read_text("/r")? == "${RULES}mode codex strict\n" && g.page == PAGE_HOME
+}
+test "window: Codex to Strict with the keyboard only, normal size" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { by_keys(940.0, 720.0)? } }
+test "window: Codex to Strict with the keyboard only, small size" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { by_keys(480.0, 560.0)? } }
+
+test "window: Activity pages, details and Escape" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        ctrl(mut m, mut g, '2')
+        press(mut m, mut g, .PageDown)
+        assert g.from == PAGE_ROWS
+        press(mut m, mut g, .PageDown)
+        assert g.from == PAGE_ROWS
+        press(mut m, mut g, .PageUp)
+        assert g.from == 0
+        assert click(mut m, mut g, line_id(0)) && g.open == g.hits[0].key
+        press(mut m, mut g, .Escape)
+        assert g.open == "" && g.page == PAGE_ACTIVITY
+    }
+}
+test "window: a 253 character host leaves the time on the row" {
+    let host = ""
+    for _ in 0..60 { host.push("abc.") }
+    host.push("w.example.com")
+    assert host.len() == 253
+    let g = with(RULES, [entry("codex", host, "deny", "rules-strict", 99000)])
+    g.page = PAGE_ACTIVITY
+    let m = sim(480.0, 560.0)
+    frame(mut m, g)
+    let .Some(t) = m.scene.rect_of(line_id(0).child("d")) else { assert false; return }
+    assert t.x + t.w <= 480.0
+    let .Some(r) = m.scene.rect_of(line_id(0)) else { assert false; return }
+    assert r.h < 70.0
+}
+
+fn roomy(w: f32, h: f32, beat: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    seed()?
+    std.sys.write_text("/a", beat)?
+    let g = open_gui()
+    let m = sim(w, h)
+    let f = fit(w, h)
+    // Home: the last app shown and the button that shows the rest.
+    frame(mut m, g)
+    let apps = shown_apps(g, f)
+    assert inside(m, app_id(g, apps[apps.len() - 1]))
+    if folded(g, f) { assert inside(m, content_id().child("unfold")) }
+    // The Off page is the tallest mode page.
+    on_msg(mut g, .OpenApp { ix: 1 })
+    on_msg(mut g, .Draft { mode: OFF })
+    let c = sim(w, h)
+    frame(mut c, g)
+    assert inside(c, card_id(OFF)) && inside(c, content_id().child("act").child("apply")) && inside(c, content_id().child("act").child("keep"))
+    // Activity: a full page, then with an entry open.
+    on_msg(mut g, .Nav { page: PAGE_ACTIVITY })
+    let a = sim(w, h)
+    frame(mut a, g)
+    let per = page_size(g, f)
+    assert inside(a, line_id(per - 1)) && inside(a, content_id().child("pager").child("next"))
+    assert click(mut a, mut g, line_id(0)) && !g.open.is_empty()
+    assert inside(a, line_id(0))
+    if f.short || !g.gate_up { assert inside(a, content_id().child("shut")) } else { assert inside(a, line_id(per - 1)) && inside(a, content_id().child("pager").child("next")) }
+}
+test "window: every control fits, running" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { roomy(940.0, 720.0, "1")?; roomy(480.0, 560.0, "1")? } }
+test "window: every control fits, stopped" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { roomy(940.0, 720.0, "0")?; roomy(480.0, 560.0, "0")? } }
+
+/// All text the window shows right now.
+fn shown_text(m: Sim) -> str {
+    let d = m.scene.slab.v.decl
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.text_len.len() {
+        let from = d.text_at[i].to_u64()
+        for k in from..from + d.text_len[i].to_u64() { out.push_byte(d.bytes[k]) }
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
+}
+fn check_about(m: Sim, g: Gui) {
+    assert g.page == PAGE_ABOUT
+    let t = shown_text(m)
+    assert t.contains("Version $VERSION")
+    assert t.contains("Made by Pablo Navarro (pablothethinker.com). Published by Musubi Research.")
+    assert t.contains("AI apps keep their internet while known trackers are blocked")
+    assert t.contains("not a hard wall against hostile code")
+    assert t.contains("MIT") && t.contains("Written in Blood")
+    assert t.contains("LobeHub Icons") && t.contains("belong to their owners")
+    // Everything fits without scrolling.
+    let last = about_notes().len() - 1
+    assert inside(m, content_id().child("who")) && inside(m, content_id().index(last))
+}
+fn about_at(w: f32, h: f32) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    seed()?
+    let g = open_gui()
+    let narrow = fit(w, h).narrow
+    let id = if narrow { ui.key("root").child("head").child("tabs").child("About") } else { tab_id("About") }
+    // By click.
+    let m = sim(w, h)
+    frame(mut m, g)
+    assert !shown_text(m).contains("Made by")
+    assert click(mut m, mut g, id)
+    check_about(m, g)
+    // By shortcut.
+    ctrl(mut m, mut g, '1')
+    assert g.page == PAGE_HOME
+    ctrl(mut m, mut g, '4')
+    check_about(m, g)
+    // By Tab and Enter.
+    ctrl(mut m, mut g, '1')
+    for _ in 0..12 { if m.scene.focused() != id { press(mut m, mut g, .Tab) } }
+    assert m.scene.focused() == id
+    press(mut m, mut g, .Enter)
+    check_about(m, g)
+    // The paragraph is no longer on Rules.
+    ctrl(mut m, mut g, '3')
+    assert !shown_text(m).contains("hostile code")
+}
+test "window: About opens by click, shortcut and Tab, and fits, normal size" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { about_at(940.0, 720.0)? } }
+test "window: About opens by click, shortcut and Tab, and fits, small size" { provide { std.sys.MemFs, std.sys.Clock.Fixed } { about_at(480.0, 560.0)? } }
+
+test "window: unknown app and locked-file conflict are refused without changing rules" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/r", RULES)?
+        let before = std.sys.Fs.read_text("/r")?
+        assert save_mode("/r", "claud", STRICT) == Saved.UnknownApp
+        assert std.sys.Fs.read_text("/r")? == before
+        {
+            let held = std.sys.Fs.open("/r", .Read)?
+            defer std.sys.Fs.close_quiet(move held)
+            std.sys.Fs.lock(held, .Exclusive)?
+            defer { let _ = try std.sys.Fs.lock(held, .Unlock) }
+            assert save_mode("/r", "codex", STRICT) == Saved.Conflict
+            assert std.sys.Fs.read_text("/r")? == before
+        }
+        assert save_mode("/r", "codex", STRICT) == Saved.Done
+        assert std.sys.Fs.read_text("/r")?.contains("mode codex strict")
+    }
+}
+
+test "window: broad private allow shows a warning and port-scoped allow shows the port" {
+    let g = with("no-blocklist\nmode * shield\nallow claude 192.168.1.50\nallow codex 10.9.9.9 4443\n", [])
+    g.page = PAGE_RULES
+    let items = rule_items(g.policy)
+    assert items.len() == 2
+    assert items[0].what == "192.168.1.50 (all ports)"
+    assert items[1].what == "10.9.9.9:4443"
+    let m = sim(940.0, 720.0)
+    frame(mut m, g)
+    let t = shown_text(m)
+    assert t.contains("Private address open on every port")
+    assert t.contains("192.168.1.50")
+}
+
+test "window: short private ip warning suggests canonical rule and ssh reasons explain cleanly" {
+    let g = with("no-blocklist\nmode * shield\nallow claude 127.1\nssh claude devbox.tail.ts.net 100.64.0.9\nallow codex devbox.tail.ts.net 100.64.0.9 8080\n", [])
+    g.page = PAGE_RULES
+    let items = rule_items(g.policy)
+    assert items.len() == 3
+    assert items[1].what == "SSH devbox.tail.ts.net (100.64.0.9)"
+    assert items[2].what == "devbox.tail.ts.net:8080 (100.64.0.9)"
+    let m = sim(940.0, 720.0)
+    frame(mut m, g)
+    let t = shown_text(m)
+    assert t.contains("allow claude 127.0.0.1 443")
+    assert ex(RULES, "claude", "devbox.tail.ts.net", "deny", "device-changed").title == "Device address changed"
+    assert ex(RULES, "claude", "devbox.tail.ts.net", "deny", "bad-ssh").title == "Not a valid SSH connection"
+}
+
+test "window: a device line shows as one rule" {
+    let p = fw.parse_rules("no-blocklist\ndevice claude devbox.tail.ts.net 100.64.0.9\ndevice codex 100.64.0.11\n") ?? fw.Policy.empty()
+    let items = rule_items(p)
+    assert items.len() == 2
+    assert items[0].what == "SSH devbox.tail.ts.net (100.64.0.9)"
+    assert items[1].what == "SSH 100.64.0.11"
+}
+
+test "GitHub login needs confirmation and removal takes all scopes away" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        assert click(mut m, mut g, tab_id("Logins")) && g.page == PAGE_LOGINS
+        on_msg(mut g, .Login { ix: 1, allow: true })
+        assert g.policy.logins.len() == 0
+        on_msg(mut g, .AskLogin { ix: 1 })
+        on_msg(mut g, .Login { ix: 1, allow: true })
+        assert g.policy.logins.len() == 1
+        on_msg(mut g, .Login { ix: 1, allow: false })
+        assert g.policy.logins.len() == 0
+        g.boxed = true
+        on_msg(mut g, .AskLogin { ix: 1 })
+        on_msg(mut g, .Login { ix: 1, allow: true })
+        assert g.policy.logins.len() == 0
+    }
+}

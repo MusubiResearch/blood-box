@@ -1,0 +1,138 @@
+/// Colours, text styles and the small building blocks every page uses.
+namespace fwgui
+
+pub struct Pal {
+    pub bg: ui.Color, pub surface: ui.Color, pub raised: ui.Color, pub line: ui.Color, pub control: ui.Color,
+    pub text: ui.Color, pub dim: ui.Color, pub ok: ui.Color, pub ok_bg: ui.Color, pub warn: ui.Color, pub warn_bg: ui.Color,
+    pub bad: ui.Color, pub bad_bg: ui.Color, pub link: ui.Color, pub primary: ui.Color,
+}
+
+fn hex(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn pal(s: Gui) -> Pal {
+    if s.light {
+        Pal {
+            bg: hex(0xF3F4F6), surface: hex(0xFFFFFF), raised: hex(0xE9EBEF), line: hex(0xD3D7DE), control: hex(0x6F7785),
+            text: hex(0x16181D), dim: hex(0x4C535F), ok: hex(0x17663A), ok_bg: hex(0xE4F4EA), warn: hex(0x7A4B00), warn_bg: hex(0xFCF0D9),
+            bad: hex(0xA3261E), bad_bg: hex(0xFCE7E5), link: hex(0x1C56B8), primary: hex(0x1F5FCC),
+        }
+    } else {
+        Pal {
+            bg: hex(0x111215), surface: hex(0x1A1C21), raised: hex(0x24272E), line: hex(0x343841), control: hex(0x7D8592),
+            text: hex(0xF2F3F5), dim: hex(0xB0B5BF), ok: hex(0x74D39A), ok_bg: hex(0x17291F), warn: hex(0xF2BD62), warn_bg: hex(0x2E2514),
+            bad: hex(0xFF958C), bad_bg: hex(0x331A1A), link: hex(0x8AB8FF), primary: hex(0x2F6FE0),
+        }
+    }
+}
+
+fn tone_ink(p: Pal, t: Tone) -> ui.Color { match t { .Ok => p.ok, .Warn => p.warn, .Bad => p.bad, .Mute => p.dim } }
+fn tone_bg(p: Pal, t: Tone) -> ui.Color { match t { .Ok => p.ok_bg, .Warn => p.warn_bg, .Bad => p.bad_bg, .Mute => p.raised } }
+fn tone_mark(t: Tone) -> str { match t { .Ok => TICK, .Warn => "!", .Bad => "×", .Mute => "–" } }
+
+/// The system font may have no tick, so it is drawn. Everything else is a plain character.
+const TICK: str = "tick"
+
+fn mark(mut v: ui.View<Msg>, key: str, what: str, size: f32, color: ui.Color) {
+    if what != TICK { say(mut v, key, what, size, BOLD, color); return }
+    v.canvas(key, ui.Size.new(size, size)) { mut c, _t =>
+        let st = ui.canvas.StrokeStyle { ink: color, width: size * 0.15 }
+        c.line(ui.canvas.Pt { x: size * 0.12, y: size * 0.55 }, ui.canvas.Pt { x: size * 0.40, y: size * 0.82 }, st)
+        c.line(ui.canvas.Pt { x: size * 0.40, y: size * 0.82 }, ui.canvas.Pt { x: size * 0.90, y: size * 0.22 }, st)
+    }
+    v.decorative()
+}
+
+const REG: u8 = ui.FACE_REGULAR
+const BOLD: u8 = ui.FACE_BOLD
+
+/// The point or two above and below keeps the tails of letters like g from being cut off.
+fn txt(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font { size_pt: size, face, explicit_face: true }, color: .Some(color), pad: ui.Insets.xy(0.0, if size < 12.4 { 2.0 } else { 1.0 }), ..ui.Style.plain() }
+}
+
+fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) { v.text(key, text, v.style(txt(size, face, color))) }
+
+/// Second-line text.
+fn sub(mut v: ui.View<Msg>, p: Pal, key: str, text: str) { say(mut v, key, text, 12.5, REG, p.dim) }
+
+/// A sign in a ring. The word next to it always says the same thing.
+fn sign(mut v: ui.View<Msg>, key: str, what: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { corners: .Circle, border_w: if size > 24.0 { 2.0 } else { 1.5 }, border: .Some(color), ..ui.Style.plain() })
+    v.row(key, ui.Box { style: st, w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        mark(mut v, "g", what, size * 0.58, color)
+    }
+}
+
+/// A rounded list box. The padding leaves room for the focus ring.
+fn group(mut v: ui.View<Msg>, p: Pal, key: str, body: (mut ui.View<Msg>) -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.surface), radius: 10.0, border_w: 1.0, border: .Some(p.line), ..ui.Style.plain() })
+    v.col(key, ui.Box { style: st, gap: 2.0, pad: ui.Insets.all(5.0) }) { mut v => body(mut v) }
+}
+
+/// No fill of its own at rest, so it never paints over the focus ring of the row above.
+fn row_style(p: Pal, id: ui.Id) -> ui.Style { ui.Style { hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), radius: 6.0, focus_for: id, ..ui.Style.plain() } }
+
+@derive(Copy, Eq) pub enum Look { Plain, Primary, Danger, Chosen, Dead }
+
+fn button(mut v: ui.View<Msg>, p: Pal, key: str, label: str, look: Look, move msg: Msg) {
+    let (bg, over, edge, ink, face) = match look {
+        .Plain => (p.raised, p.line, p.control, p.text, REG),
+        .Primary => (p.primary, p.primary, p.primary, hex(0xFFFFFF), BOLD),
+        .Danger => (p.bad_bg, p.raised, p.bad, p.bad, BOLD),
+        .Chosen => (p.text, p.text, p.text, p.bg, BOLD),
+        .Dead => (p.bg, p.bg, p.line, p.dim, REG),
+    }
+    let st = ui.Style {
+        font: ui.Font { size_pt: 13.0, face, explicit_face: true, align: .Center }, color: .Some(ink),
+        bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), border_w: 1.0, border: .Some(edge), radius: 6.0,
+        pad: ui.Insets.xy(14.0, 7.0), ..ui.Style.plain()
+    }
+    if look == .Dead {
+        v.row(key, ui.Box { style: v.style(st), w: .Hug }) { mut v => v.describe(ui.DISABLED, ""); say(mut v, "l", label, 13.0, REG, ink) }
+        return
+    }
+    st.focus_for = v.scope_id().child(key)
+    v.button_box(key, label, .Hug, .Hug, v.style(st), move msg)
+}
+
+/// A coloured box with a sign, a bold line, and one line under it.
+fn notice(mut v: ui.View<Msg>, p: Pal, key: str, tone: Tone, head: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(tone_bg(p, tone)), radius: 8.0, ..ui.Style.plain() })
+    v.row(key, ui.Box { style: st, gap: 10.0, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        sign(mut v, "s", "!", 18.0, tone_ink(p, tone))
+        v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, "h", head, 13.0, BOLD, p.text)
+            say(mut v, "b", text, 13.0, REG, p.text)
+        }
+    }
+}
+
+fn code_style(p: Pal) -> ui.Style { ui.Style { font: ui.Font { size_pt: 12.5, face: ui.FACE_MONO, explicit_face: true }, color: .Some(p.text), ..ui.Style.plain() } }
+
+/// Text to type or copy by hand, exactly as shown.
+fn code(mut v: ui.View<Msg>, p: Pal, key: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(p.bg), radius: 4.0, border_w: 1.0, border: .Some(p.line), ..ui.Style.plain() })
+    v.col(key, ui.Box { style: st, pad: ui.Insets.xy(10.0, 6.0) }) { mut v => v.text("t", text, v.style(code_style(p))) }
+}
+
+/// A host with the words before and after it.
+pub struct Named { pub pre: str, pub host: str, pub post: str }
+
+/// One line of text whose host is cut at the start when it does not fit in `room`.
+fn host_text(mut v: ui.View<Msg>, key: str, h: Named, size: f32, face: u8, color: ui.Color, room: f32) {
+    let st = txt(size, face, color)
+    let whole = "${h.pre}${h.host}${h.post}"
+    let shown = whole.clone()
+    if v.measure_text(whole, st.font) > room {
+        let left = room - v.measure_text("${h.pre}${h.post}", st.font)
+        let widths: Vec<f32> = []
+        for i in 0..h.host.len() {
+            let c: view str = h.host[i..i + 1]
+            widths.push(v.measure_text(c.to_owned(), st.font))
+        }
+        let dots = v.measure_text("…", st.font)
+        shown = "${h.pre}${cut_start(h.host, widths.view_of(), dots, left)}${h.post}"
+    }
+    v.text(key, shown, v.style(st))
+}

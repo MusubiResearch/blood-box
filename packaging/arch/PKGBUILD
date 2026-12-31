@@ -1,0 +1,73 @@
+# Blood Security Box: local Arch package, built from this source folder. Not published anywhere.
+#   makepkg -si                     gate, command line and MCP
+#   BLOODFW_WINDOW=1 makepkg -si    also the window (needs wgpu-native v29, see README.md)
+pkgname=blood-security-box
+pkgver=0.8.0
+pkgrel=1
+pkgdesc="Blood Firewall: AI apps keep their internet, trackers stay home (written in Blood)"
+arch=('x86_64')
+license=('MIT')
+depends=('bubblewrap' 'python' 'systemd')
+makedepends=('clang' 'git')
+optdepends=('github-cli: GitHub login for approved repositories' 'openssh: SSH from inside the box' 'tailscale: pick devices by name')
+if [ "${BLOODFW_WINDOW:-0}" = 1 ]; then
+  depends+=('wayland' 'libxkbcommon' 'libxcb' 'harfbuzz' 'fontconfig' 'freetype2' 'vulkan-icd-loader')
+fi
+install=blood-security-box.install
+options=('!strip' '!debug')
+
+# Blood's downloads, cache and store go into a new folder for every build, so no earlier build is used.
+# Blood does not allow them inside the source folder, so it is made under TMPDIR and removed after build().
+# BLOODFW_BLOOD_CACHE=DIR reuses a folder of already fetched packages (for building without network).
+_blood_env() {
+  local tmp; tmp=$(cat "$srcdir/blood-tmp")
+  export XDG_CACHE_HOME="${BLOODFW_BLOOD_CACHE:-$tmp/cache}" BLOOD_DB="$tmp/store"
+  export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
+}
+
+_fail() { printf 'blood-security-box: %s\n' "$@" >&2; return 1; }
+
+prepare() {
+  export BLOOD_CC="${BLOOD_CC:-$(command -v clang)}"
+  command -v blood >/dev/null || _fail "Blood 0.0.26 is not on PATH. Get it from https://blood-lang.org"
+  case "$(blood --version)" in
+    "blood 0.0.26"|"blood 0.0.26 "*) ;;
+    *) _fail "this needs Blood 0.0.26, found: $(blood --version)" ;;
+  esac
+  [ -x "$BLOOD_CC" ] || _fail "Clang 23 is missing: sudo pacman -S clang"
+  local major; major=$("$BLOOD_CC" -dumpversion); major=${major%%.*}
+  [ "$major" -ge 23 ] || _fail "this needs Clang 23 or newer, $BLOOD_CC is version $major"
+  if [ "${BLOODFW_WINDOW:-0}" = 1 ]; then
+    { [ -f /usr/include/webgpu/wgpu.h ] || [ -f /usr/local/include/webgpu/wgpu.h ]; } &&
+    { [ -f /usr/lib/libwgpu_native.so ] || [ -f /usr/local/lib/libwgpu_native.so ]; } ||
+      _fail "the window needs wgpu-native v29 (include/webgpu and libwgpu_native.so) in /usr/local." \
+            "Get it from https://github.com/gfx-rs/wgpu-native/releases or build without BLOODFW_WINDOW=1."
+  fi
+  mktemp -d "${TMPDIR:-/var/tmp}/blood-security-box.XXXXXX" > "$srcdir/blood-tmp"
+  _blood_env
+  (cd "$startdir/../.." && blood pkg fetch) || {
+    local tmp; tmp=$(cat "$srcdir/blood-tmp"); chmod -R u+w "$tmp" && rm -r -- "$tmp"
+    _fail "could not fetch the Blood packages listed in package.lock. This step needs the network."
+  }
+}
+
+build() {
+  _blood_env
+  local out="$srcdir/build" window=${BLOODFW_WINDOW:-0}
+  rm -f "$out/bloodfw" "$out/bloodfw-gate" "$out/bloodfw-mcp" "$out/bloodfw-gui" "$out/bloodfw-box-exec"
+  if [ "$window" = 1 ]; then
+    # Blood looks for Clang's own headers beside the compiler it is given, so the wrapper gets its own folder.
+    local cc="$srcdir/cc"; mkdir -p "$cc/bin"
+    ln -sfn "$BLOOD_CC" "$cc/bin/clang"
+    ln -sfn "$(dirname "$(dirname "$("$BLOOD_CC" -print-resource-dir)")")" "$cc/lib"
+    install -m755 "$startdir/../../jail/wgpu-clang" "$cc/bin/wgpu-clang"
+    export BLOODFW_GUI_CC="$cc/bin/wgpu-clang"
+  fi
+  BSB_WINDOW="$window" BSB_BUILD_FLAGS=--offline "$startdir/../../scripts/build.sh" "$out"
+  local tmp; tmp=$(cat "$srcdir/blood-tmp")
+  chmod -R u+w "$tmp" && rm -r -- "$tmp"
+}
+
+package() {
+  "$startdir/../../scripts/stage.sh" "$srcdir/build" "$pkgdir"
+}

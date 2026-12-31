@@ -1,0 +1,1001 @@
+/// Private box builder and launcher for `bloodfw run`.
+/// Builds a clean bubblewrap sandbox with:
+/// - /usr read-only, fresh /tmp, /run, /var, minimal made-up /etc
+/// - lasting private home (mode 0700) mounted at the user's real home path
+/// - only this app's gate socket and read-only view/APP folder
+/// - approved project folders (--bind-fd), read-only tool folders and T3 attachments (--ro-bind-fd)
+/// - Landlock + door readiness via `bloodfw-box-exec` (strict for all apps, relaxed for codex only)
+/// - --new-session without a terminal; TIOCSTI check with a terminal
+namespace bloodfw
+
+pub const BOX_MARKER: str = "# bloodfw-box"
+pub const BOX_MARKER_PATH: str = "/run/systemd/resolve/.bloodfw-box"
+pub const TIOCSTI_SYSCTL: str = "/proc/sys/dev/tty/legacy_tiocsti"
+
+pub struct FdMount {
+    pub fd: i32,
+    pub dest: str,
+}
+
+pub struct BoxSpec {
+    pub app: str,
+    pub uid: u32,
+    pub gid: u32,
+    pub user: str,
+    pub real_home: str,
+    pub private_home: str,
+    pub etc_dir: str,
+    pub sock: str,
+    pub login_dir: str = "",
+    pub view_dir: str,
+    pub gate_alive: str,
+    pub gate_bin: str,
+    pub box_exec_bin: str,
+    pub cli_bin: str,
+    pub mcp_bin: str = "",
+    pub box_marker: str,
+    pub ssh_cfg: str,
+    pub runtime_dir: str,
+    pub agent_src: str,
+    pub agent_name: str,
+    /// The agent's program when it lies inside an approved project: mounted read-only over itself.
+    pub agent_in_project: Option<FdMount> = .None,
+    pub tool_mounts: Vec<FdMount>,
+    pub tool_path_dirs: Vec<str>,
+    pub projects: Vec<FdMount>,
+    pub t3_attachments: Option<FdMount>,
+    pub chdir: str,
+    pub passes: Vec<u16>,
+    pub has_tty: bool,
+    pub relaxed_codex: bool,
+    pub hide_usr_wrap: bool,
+    pub extra_env: Vec<(str, str)>,
+    pub cmd: Vec<str>,
+}
+
+/// True when `dev.tty.legacy_tiocsti` is `"0"` (kernel blocks TIOCSTI injection from the box).
+pub fn tiocsti_is_blocked(sysctl_text: Option<str>) -> bool {
+    let .Some(t) = sysctl_text else { return false }
+    t.trim() == "0"
+}
+
+/// True if an environment variable name is safe and needed to forward into the box.
+/// Never forwards BLOODFW_*, loader vars (LD_*, DYLD_*, etc.), DBUS_*, SSH_*, GIT_SSH_COMMAND,
+/// config/home path overrides (*_CONFIG_DIR, *_HOME), or shell hooks.
+pub fn should_forward_env(app: str, name: str) -> bool {
+    if name.is_empty() { return false }
+    // Hard-denied prefixes and suffixes (defense in depth).
+    if name.starts_with("BLOODFW_") || name.starts_with("LD_") || name.starts_with("DYLD_")
+        || name.starts_with("GLIBC_") || name.starts_with("GCONV_") || name.starts_with("DBUS_")
+        || name.starts_with("SSH_") || name.starts_with("GPG_") || name.starts_with("XDG_") {
+        return false
+    }
+    if name.ends_with("_CONFIG_DIR") || name.ends_with("_HOME") {
+        return false
+    }
+    if name == "BASH_ENV" || name == "ENV" || name == "CDPATH" || name == "ZDOTDIR"
+        || name == "IFS" || name == "PS4" || name == "PROMPT_COMMAND" || name == "LOCPATH"
+        || name == "HOSTALIASES" || name == "RES_OPTIONS" || name == "PYTHONPATH"
+        || name == "PYTHONSTARTUP" || name == "NODE_OPTIONS" || name == "PERL5OPT"
+        || name == "RUBYOPT" || name == "DISPLAY" || name == "WAYLAND_DISPLAY"
+        || name == "XAUTHORITY" || name == "HOME" || name == "USER" || name == "LOGNAME"
+        || name == "PATH" || name == "TMPDIR" || name == "SHELL" || name == "PWD" || name == "OLDPWD"
+        || name == "GIT_SSH_COMMAND" {
+        return false
+    }
+    // Allowed terminal, locale, timezone, editor, color, and git identity vars (never GIT_SSH_COMMAND).
+    if name == "TERM" || name == "COLORTERM" || name == "LANG" || name == "TZ"
+        || name == "EDITOR" || name == "VISUAL" || name == "PAGER"
+        || name == "NO_COLOR" || name == "FORCE_COLOR" || name == "CLICOLOR" || name == "CLICOLOR_FORCE"
+        || name.starts_with("LC_")
+        || name == "GIT_AUTHOR_NAME" || name == "GIT_AUTHOR_EMAIL"
+        || name == "GIT_COMMITTER_NAME" || name == "GIT_COMMITTER_EMAIL" {
+        return true
+    }
+    // T3 Code's and MCP's own, for every agent.
+    if name.starts_with("T3CODE_") || name.starts_with("MCP_") { return true }
+    // Each agent gets its own maker's variables and never another maker's keys.
+    let own: Vec<str> = match app {
+        "claude" => ["CLAUDE_", "ANTHROPIC_"],
+        "codex" => ["CODEX_", "OPENAI_"],
+        "gemini" => ["GEMINI_", "GOOGLE_GENAI_", "GOOGLE_API_KEY"],
+        "cursor-agent" => ["CURSOR_"],
+        "grok" => ["GROK_", "XAI_"],
+        _ => [],
+    }
+    for o in own { if name.starts_with(o) { return true } }
+    false
+}
+
+/// Collects allowlisted host environment variables to forward into the box.
+pub fn collect_box_env(app: str, host_vars: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in host_vars {
+        if should_forward_env(app, k) { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+/// True if `p` looks like a Blood Firewall wrapper directory (must never be on box PATH or tool mounts).
+pub fn is_wrap_dir(p: str) -> bool {
+    p.ends_with("/bloodfw/wrap") || p.ends_with("/blood-security-box/wrap") || p.ends_with("/jail/wrap")
+        || p.contains("/bloodfw/wrap/") || p.contains("/blood-security-box/wrap/")
+}
+
+/// True if `p` is Omarchy's account dispatcher directory.
+pub fn is_omarchy_dispatcher_dir(p: str) -> bool {
+    p.ends_with("/omarchy/agent-accounts/bin") || p.contains("/omarchy/agent-accounts/bin/")
+}
+
+/// True if `path` is inside Omarchy's account dispatcher dir OR is a small script calling `omarchy-agent-account-exec`.
+pub fn is_omarchy_dispatcher_file(path: str) -> bool needs { std.sys.Fs } {
+    if is_omarchy_dispatcher_dir(path) { return true }
+    let head = try { std.sys.Fs.read_regular_bounded(path, 512)? } catch { std.sys.IoError { .. } => return false }
+    let txt = head.to_str() ?? ""
+    txt.starts_with("#!") && txt.contains("omarchy-agent-account-exec")
+}
+
+/// Builds the PATH inside the box: agent dir (if any), approved tool bin dirs, then /usr/bin.
+pub fn build_box_path(has_agent_dir: bool, tool_path_dirs: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    if has_agent_dir { parts.push("/opt/bloodfw/agent") }
+    for d in tool_path_dirs {
+        if !d.is_empty() && !is_wrap_dir(d) && !is_omarchy_dispatcher_dir(d) && !parts.contains(d) {
+            parts.push(d.clone())
+        }
+    }
+    if !parts.contains("/usr/bin") { parts.push("/usr/bin") }
+    std.text.join(parts, ":")
+}
+
+/// Sanitizes a username for /etc/passwd (ASCII letters, digits, _, -, .).
+pub fn safe_username(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if ok { out.push_byte(b) }
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { "user" } else { s }
+}
+
+/// Writes the minimal made-up /etc files into `etc_dir`.
+pub fn write_box_etc(etc_dir: str, uid: u32, gid: u32, user: str, real_home: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.make_dir_all(etc_dir)).is_err() { return false }
+    let u = safe_username(user)
+    let passwd = "root:x:0:0:root:/root:/bin/sh\n$u:x:$uid:$gid:$u:$real_home:/bin/bash\n"
+    let group = "root:x:0:\n$u:x:$gid:\n"
+    let hosts = "127.0.0.1 localhost\n::1 localhost\n"
+    let nss = "passwd: files\ngroup: files\nhosts: files\n"
+    let hconf = "multi on\n"
+    if (try std.sys.Fs.write_atomic("$etc_dir/passwd", std.bytes.of_str(passwd).view_of())).is_err() { return false }
+    if (try std.sys.Fs.write_atomic("$etc_dir/group", std.bytes.of_str(group).view_of())).is_err() { return false }
+    if (try std.sys.Fs.write_atomic("$etc_dir/hosts", std.bytes.of_str(hosts).view_of())).is_err() { return false }
+    if (try std.sys.Fs.write_atomic("$etc_dir/nsswitch.conf", std.bytes.of_str(nss).view_of())).is_err() { return false }
+    if (try std.sys.Fs.write_atomic("$etc_dir/host.conf", std.bytes.of_str(hconf).view_of())).is_err() { return false }
+    true
+}
+
+/// Ensures `private_home` exists as a real directory (not a symlink) with mode 0700, even if it already existed.
+pub fn ensure_private_home_0700(private_home: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if (try std.sys.Fs.make_dir_all(private_home)).is_err() { return false }
+    let flags = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = try { std.os.open(private_home, flags, 0u32)? } catch { std.os.Errno { .. } => return false }
+    let raw = std.os.into_raw(move fd)
+    let ok = (try std.os.fchmod(raw, 448u32)).is_ok()
+    std.os.close_quiet(std.os.from_raw(raw))
+    ok
+}
+
+/// Closes every open file descriptor >= 3 except those listed in `keep_fds`, so bwrap and the agent
+/// inherit nothing unexpected.
+pub fn close_extra_fds(keep_fds: Vec<i32>) needs { std.sys.Fs, std.os.Libc } {
+    let entries = (try std.sys.Fs.list("/proc/self/fd")).ok() ?? []
+    let to_close: Vec<i32> = []
+    for e in entries {
+        if (try std.num.parse_i64(e.name)).ok() is .Some(n) {
+            if n >= 3 && n <= 1048576 {
+                let fd_i = n.to_i32()
+                if !keep_fds.contains(fd_i) { to_close.push(fd_i) }
+            }
+        }
+    }
+    for fd_i in to_close {
+        std.os.close_quiet(std.os.from_raw(fd_i))
+    }
+}
+
+/// Constructs the full `bwrap` argv for the private box (pure, testable).
+pub fn build_box_argv(spec: BoxSpec) -> Vec<str> {
+    let argv: Vec<str> = [
+        "bwrap",
+        "--unshare-user",
+        "--uid", "${spec.uid}",
+        "--gid", "${spec.gid}",
+        "--unshare-pid",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--hostname", "bloodfw-box",
+        "--die-with-parent",
+        "--cap-drop", "ALL",
+    ]
+    if !spec.relaxed_codex {
+        argv.push("--disable-userns")
+    }
+    if !spec.has_tty {
+        argv.push("--new-session")
+    }
+
+    // Start with a clean environment.
+    argv.push("--clearenv")
+    let box_path = build_box_path(!spec.agent_src.is_empty(), spec.tool_path_dirs)
+    let fixed_env: Vec<(str, str)> = [
+        ("HOME", spec.real_home.clone()),
+        ("USER", safe_username(spec.user)),
+        ("LOGNAME", safe_username(spec.user)),
+        ("PATH", box_path),
+        ("SHELL", "/bin/bash"),
+        ("TMPDIR", "/tmp"),
+        ("XDG_CONFIG_HOME", "${spec.real_home}/.config"),
+        ("XDG_DATA_HOME", "${spec.real_home}/.local/share"),
+        ("XDG_STATE_HOME", "${spec.real_home}/.local/state"),
+        ("XDG_CACHE_HOME", "${spec.real_home}/.cache"),
+        ("XDG_RUNTIME_DIR", spec.runtime_dir.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:18080"),
+        ("https_proxy", "http://127.0.0.1:18080"),
+        ("HTTP_PROXY", "http://127.0.0.1:18080"),
+        ("http_proxy", "http://127.0.0.1:18080"),
+        ("ALL_PROXY", "http://127.0.0.1:18080"),
+        ("all_proxy", "http://127.0.0.1:18080"),
+        ("NO_PROXY", "localhost,127.0.0.1,::1"),
+        ("no_proxy", "localhost,127.0.0.1,::1"),
+        ("BLOODFW_APP", spec.app.clone()),
+    ]
+    for (k, v) in fixed_env {
+        argv.push("--setenv"); argv.push(k.clone()); argv.push(v.clone())
+    }
+    for (k, v) in spec.extra_env {
+        argv.push("--setenv"); argv.push(k.clone()); argv.push(v.clone())
+    }
+
+    // System programs read-only + standard Arch/Omarchy symlinks.
+    argv.push("--ro-bind"); argv.push("/usr"); argv.push("/usr")
+    argv.push("--symlink"); argv.push("usr/bin"); argv.push("/bin")
+    argv.push("--symlink"); argv.push("usr/bin"); argv.push("/sbin")
+    argv.push("--symlink"); argv.push("usr/lib"); argv.push("/lib")
+    argv.push("--symlink"); argv.push("usr/lib"); argv.push("/lib64")
+    if spec.hide_usr_wrap {
+        argv.push("--tmpfs"); argv.push("/usr/lib/blood-security-box/wrap")
+    }
+
+    // Minimal /dev, fresh /proc, /tmp, /run, /var.
+    argv.push("--dev"); argv.push("/dev")
+    argv.push("--proc"); argv.push("/proc")
+    argv.push("--tmpfs"); argv.push("/tmp")
+    argv.push("--tmpfs"); argv.push("/run")
+    argv.push("--dir"); argv.push(spec.runtime_dir.clone())
+    argv.push("--tmpfs"); argv.push("/var")
+    argv.push("--dir"); argv.push("/var/tmp")
+
+    // Read-only box marker (only the launcher can place this).
+    if !spec.box_marker.is_empty() {
+        argv.push("--dir"); argv.push("/run/systemd")
+        argv.push("--dir"); argv.push("/run/systemd/resolve")
+        argv.push("--ro-bind"); argv.push(spec.box_marker.clone()); argv.push(BOX_MARKER_PATH.clone())
+    }
+
+    // Small made-up /etc.
+    argv.push("--dir"); argv.push("/etc")
+    argv.push("--ro-bind"); argv.push("${spec.etc_dir}/passwd"); argv.push("/etc/passwd")
+    argv.push("--ro-bind"); argv.push("${spec.etc_dir}/group"); argv.push("/etc/group")
+    argv.push("--ro-bind"); argv.push("${spec.etc_dir}/hosts"); argv.push("/etc/hosts")
+    argv.push("--ro-bind"); argv.push("${spec.etc_dir}/nsswitch.conf"); argv.push("/etc/nsswitch.conf")
+    argv.push("--ro-bind"); argv.push("${spec.etc_dir}/host.conf"); argv.push("/etc/host.conf")
+    argv.push("--ro-bind"); argv.push("/etc/ld.so.cache"); argv.push("/etc/ld.so.cache")
+    argv.push("--ro-bind-try"); argv.push("/etc/localtime"); argv.push("/etc/localtime")
+    argv.push("--ro-bind-try"); argv.push("/etc/ssl"); argv.push("/etc/ssl")
+    argv.push("--ro-bind-try"); argv.push("/etc/ca-certificates"); argv.push("/etc/ca-certificates")
+    if !spec.ssh_cfg.is_empty() {
+        argv.push("--dir"); argv.push("/etc/ssh")
+        argv.push("--ro-bind"); argv.push("${spec.etc_dir}/known_hosts"); argv.push("/etc/ssh/ssh_known_hosts")
+        argv.push("--ro-bind"); argv.push(spec.ssh_cfg.clone()); argv.push("/etc/ssh/ssh_config")
+    }
+
+    // Lasting private home mounted at the user's normal home path.
+    argv.push("--bind"); argv.push(spec.private_home.clone()); argv.push(spec.real_home.clone())
+
+    // Approved read-only tool folders (by verified open fd).
+    for tm in spec.tool_mounts {
+        argv.push("--ro-bind-fd"); argv.push("${tm.fd}"); argv.push(tm.dest.clone())
+    }
+
+    // T3 Code attachments folder read-only (by verified open fd, only when started by T3 Code).
+    if spec.t3_attachments is .Some(att) {
+        argv.push("--ro-bind-fd"); argv.push("${att.fd}"); argv.push(att.dest.clone())
+    }
+
+    // Helper binaries read-only at /opt/bloodfw.
+    argv.push("--dir"); argv.push("/opt")
+    argv.push("--dir"); argv.push("/opt/bloodfw")
+    argv.push("--ro-bind"); argv.push(spec.gate_bin.clone()); argv.push("/opt/bloodfw/bloodfw-gate")
+    argv.push("--ro-bind"); argv.push(spec.box_exec_bin.clone()); argv.push("/opt/bloodfw/bloodfw-box-exec")
+    if !spec.cli_bin.is_empty() {
+        argv.push("--ro-bind-try"); argv.push(spec.cli_bin.clone()); argv.push("/opt/bloodfw/bloodfw")
+    }
+    if !spec.mcp_bin.is_empty() {
+        argv.push("--ro-bind"); argv.push(spec.mcp_bin.clone()); argv.push(MCP_IN_BOX.clone())
+    }
+    if !spec.agent_src.is_empty() && !spec.agent_name.is_empty() {
+        argv.push("--dir"); argv.push("/opt/bloodfw/agent")
+        argv.push("--ro-bind"); argv.push(spec.agent_src.clone()); argv.push("/opt/bloodfw/agent/${spec.agent_name}")
+    }
+
+    // Only this app's gate socket and its own read-only view folder.
+    argv.push("--bind"); argv.push(spec.sock.clone()); argv.push(spec.sock.clone())
+    if !spec.login_dir.is_empty() {
+        argv.push("--ro-bind"); argv.push("${spec.etc_dir}/gitconfig"); argv.push("/etc/gitconfig")
+        argv.push("--ro-bind-try"); argv.push(spec.login_dir.clone()); argv.push("/opt/bloodfw/login")
+    }
+    if !spec.view_dir.is_empty() {
+        argv.push("--ro-bind"); argv.push(spec.view_dir.clone()); argv.push(spec.view_dir.clone())
+    }
+    if !spec.gate_alive.is_empty() {
+        argv.push("--ro-bind-try"); argv.push(spec.gate_alive.clone()); argv.push(spec.gate_alive.clone())
+    }
+
+    // Approved project folders at their real paths (by verified open fd, immune to swap races).
+    for pm in spec.projects {
+        argv.push("--bind-fd"); argv.push("${pm.fd}"); argv.push(pm.dest.clone())
+    }
+    if spec.agent_in_project is .Some(am) {
+        argv.push("--ro-bind-fd"); argv.push("${am.fd}"); argv.push(am.dest.clone())
+    }
+
+    // Working directory inside the box.
+    argv.push("--chdir"); argv.push(spec.chdir.clone())
+
+    // Entrypoint: bloodfw-box-exec (starts --door, waits for readiness, applies Landlock, execs agent).
+    argv.push("--")
+    argv.push("/opt/bloodfw/bloodfw-box-exec")
+    argv.push("--gate-bin"); argv.push("/opt/bloodfw/bloodfw-gate")
+    argv.push("--gate-sock"); argv.push(spec.sock.clone())
+    for pp in spec.passes {
+        argv.push("--pass"); argv.push("$pp")
+    }
+    if spec.relaxed_codex {
+        argv.push("--scope-only")
+    }
+    argv.push("--")
+    for c in spec.cmd {
+        argv.push(c.clone())
+    }
+    argv
+}
+
+fn path_basename(p: str) -> str {
+    let i = p.len()
+    while i > 0 && p.byte(i - 1) == 47 { i -= 1 }
+    let end = i
+    while i > 0 && p.byte(i - 1) != 47 { i -= 1 }
+    let sub: view str = p[i..end]
+    sub.to_owned()
+}
+
+/// Finds a bare command name on host PATH, skipping Blood Firewall wrapper dirs and Omarchy's account dispatcher.
+pub fn find_on_host_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_var = std.sys.Env.var("PATH") ?? "/usr/bin"
+    for dir in path_var.split(":") {
+        if dir.is_empty() || is_wrap_dir(dir) || is_omarchy_dispatcher_dir(dir) { continue }
+        let cand = "$dir/$name"
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))).ok() is .Some(st) {
+            if st.kind == .File && (st.mode.to_u64() / 64) % 2 == 1 {
+                if is_omarchy_dispatcher_file(cand) { continue }
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the bin directory to add to PATH for an approved tool folder (empty if not a bin/shims folder).
+pub fn tool_bin_dir(folder: str) -> str {
+    if folder.ends_with("/shims") || folder.ends_with("/bin") { return folder.clone() }
+    ""
+}
+
+/// Looks up the username for `uid` in `/etc/passwd`, falling back to USER/LOGNAME/"user".
+pub fn lookup_username(uid: u32) -> str needs { std.sys.Env, std.sys.Fs } {
+    let want = "$uid"
+    if (try std.sys.Fs.read_text("/etc/passwd")).ok() is .Some(pw) {
+        for line in pw.lines() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let parts = line.split(":")
+            if parts.len() >= 3 && parts[2] == want && !parts[0].is_empty() {
+                return safe_username(parts[0])
+            }
+        }
+    }
+    safe_username(std.sys.Env.var("USER") ?? std.sys.Env.var("LOGNAME") ?? "user")
+}
+
+/// Reads a single line of user input from stdin one byte at a time (safe for both TTYs and piped input).
+pub fn read_prompt_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = (try std.sys.Stdio.read_in_max(mut buf, 1)).ok() ?? 0
+        if n == 0 { break }
+        let b = buf.view_of()[0]
+        if b == 10 { return (line.to_str() ?? "").trim() }
+        if b != 13 { line.push_byte(b) }
+        if line.len() > 256 { break }
+    }
+    (line.to_str() ?? "").trim()
+}
+
+/// Quotes a path for displaying an exact shell command.
+pub fn quote_for_shell(s: str) -> str {
+    let simple = !s.is_empty()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+            || b == 47 || b == 45 || b == 95 || b == 46
+        if !ok { simple = false; break }
+    }
+    if simple { return s.clone() }
+    shell_single_quote(s)
+}
+
+fn close_fd_list(fds: Vec<i32>) needs { std.os.Libc } {
+    for fd in fds { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+pub fn run(app: str, cmd: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.os.Libc } {
+    if in_box() {
+        say("bloodfw: refused: already inside the Blood Firewall box")
+        return 1
+    }
+    if !fw.is_known_app(app) {
+        say("bloodfw: unknown app '$app' (known apps: claude, codex, gemini, cursor-agent, grok)")
+        return 2
+    }
+    let sock = "${sock_dir()}/$app.sock"
+    let there = std.sys.Fs.exists(sock) ?? false
+    if !there { say("bloodfw: the gate has no socket for $app yet ($sock). Start the gate with $app in its list."); return 1 }
+    let rpath = rules_path()
+    let r_there = std.sys.Fs.exists(rpath) ?? true
+    if !r_there { say("bloodfw: rules file is missing ($rpath); refusing to start $app"); return 1 }
+    let text = try { std.sys.Fs.read_text(rpath)? } catch {
+        std.sys.IoError { .. } => { say("bloodfw: cannot read rules file ($rpath); refusing to start $app"); return 1 }
+        std.Malformed { .. } => { say("bloodfw: rules file is not valid UTF-8 ($rpath); refusing to start $app"); return 1 }
+    }
+    let p = try { fw.parse_rules(text)? } catch {
+        e => { say("bloodfw: ${fw.bad_rule_message(e)} ($rpath); refusing to start $app"); return 1 }
+    }
+
+    // Locate bloodfw-gate and bloodfw-box-exec next to bloodfw.
+    let me = std.sys.Process.self_path() ?? ""
+    let dir = std.path.parent(me) ?? "."
+    let gate_bin = "$dir/bloodfw-gate"
+    let box_exec_bin = "$dir/bloodfw-box-exec"
+    if !(std.sys.Fs.exists(gate_bin) ?? false) {
+        say("bloodfw: missing gate binary ($gate_bin); refusing to start $app")
+        return 1
+    }
+    if !(std.sys.Fs.exists(box_exec_bin) ?? false) {
+        say("bloodfw: missing box helper ($box_exec_bin); refusing to start $app")
+        return 1
+    }
+
+    // Terminal detection and TIOCSTI safety check (fail closed if TTY and TIOCSTI is not blocked).
+    let has_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if has_tty {
+        let sysctl = (try std.sys.Fs.read_text(TIOCSTI_SYSCTL)).ok()
+        if !tiocsti_is_blocked(sysctl) {
+            say("bloodfw: refusing to start $app in a terminal because dev.tty.legacy_tiocsti is not 0 ($TIOCSTI_SYSCTL).")
+            say("Set 'sysctl -w dev.tty.legacy_tiocsti=0' (or run without a terminal) so the box cannot type into your terminal.")
+            return 1
+        }
+    }
+
+    let raw_home = home()
+    let real_home = (try std.sys.Fs.resolve(raw_home)).ok() ?? raw_home
+    let private_home = "$real_home/.local/share/bloodfw/homes/$app"
+    if !ensure_private_home_0700(private_home) {
+        say("bloodfw: cannot create or secure private home ($private_home, mode 0700); refusing to start $app")
+        return 1
+    }
+
+    let sdir = sock_dir()
+    let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let host = host_paths(real_home)
+
+    // Track all opened dir fds so we can clean them up on any early return, and pass only them to bwrap.
+    let keep_fds: Vec<i32> = []
+    let project_mounts: Vec<FdMount> = []
+    let approved: Vec<str> = []
+
+    // Open and verify each saved project approval once with O_NOFOLLOW; leave out any that fail and warn.
+    let saved_all = load_projects()
+    for item in saved_all {
+        if item.app != app { continue }
+        if approved.contains(item.path) { continue }
+        match open_approved_project_fd(item.path, host) {
+            .Ok(fd) => {
+                keep_fds.push(fd)
+                project_mounts.push(FdMount { fd, dest: item.path.clone() })
+                approved.push(item.path.clone())
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bloodfw: leaving out ${item.path}: $why")
+            }
+        }
+    }
+
+    // Check current working directory against passing approvals (or real_home -> private_home).
+    let cwd = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => {
+            close_fd_list(keep_fds)
+            say("bloodfw: cannot determine current folder; refusing to start $app")
+            return 1
+        }
+    }
+    let chdir = cwd.clone()
+    let cwd_ok = false
+    if cwd == real_home || is_same_or_inside(cwd, private_home) {
+        cwd_ok = true
+        chdir = real_home.clone()
+    } else {
+        for a in approved {
+            if is_same_or_inside(cwd, a) { cwd_ok = true; break }
+        }
+    }
+
+    if !cwd_ok {
+        // If cwd was NOT covered by any passing approval, check if a saved approval for it failed safety check.
+        for item in saved_all {
+            if item.app == app && is_same_or_inside(cwd, item.path) {
+                close_fd_list(keep_fds)
+                say("bloodfw: refusing to start $app: approved folder ${item.path} failed safety check")
+                return 1
+            }
+        }
+        // Check if cwd is forbidden to approve.
+        if check_project_forbidden(cwd, host) is .Some(why) {
+            close_fd_list(keep_fds)
+            say("bloodfw: refusing to start $app in $cwd: $why")
+            return 1
+        }
+        if has_tty {
+            if is_broad_folder(cwd) {
+                std.sys.Stdio.eprintln("Warning: $cwd is a broad folder; $app will be able to read and write everything inside it.")
+            }
+            let prompt = "Folder is not approved for $app: $cwd\nAllow $app to access this folder? [o]nce / [a]lways / [N]o: "
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str(prompt).view_of()) ?? ()
+            let ans = ascii_lower(read_prompt_line())
+            if ans == "o" || ans == "once" {
+                match open_approved_project_fd(cwd, host) {
+                    .Ok(fd) => {
+                        keep_fds.push(fd)
+                        project_mounts.push(FdMount { fd, dest: cwd.clone() })
+                        approved.push(cwd.clone())
+                    }
+                    .Err(why) => {
+                        close_fd_list(keep_fds)
+                        say("bloodfw: refusing to start $app: $why")
+                        return 1
+                    }
+                }
+            } else if ans == "a" || ans == "always" {
+                let (mrc, _) = mutate_projects_file(app, cwd, true)
+                if mrc != 0 { close_fd_list(keep_fds); return mrc }
+                match open_approved_project_fd(cwd, host) {
+                    .Ok(fd) => {
+                        keep_fds.push(fd)
+                        project_mounts.push(FdMount { fd, dest: cwd.clone() })
+                        approved.push(cwd.clone())
+                    }
+                    .Err(why) => {
+                        close_fd_list(keep_fds)
+                        say("bloodfw: refusing to start $app: $why")
+                        return 1
+                    }
+                }
+            } else {
+                close_fd_list(keep_fds)
+                say("bloodfw: not approved; $app was not started")
+                return 1
+            }
+        } else {
+            close_fd_list(keep_fds)
+            say("bloodfw: folder is not approved for $app: $cwd")
+            say("Approve it first: bloodfw allow-project $app ${quote_for_shell(cwd)}")
+            return 1
+        }
+    }
+
+    // Warn clearly if cwd is a Git worktree whose .git target is outside approved folders.
+    if chdir != real_home {
+        for mdir in missing_external_git_dirs(chdir, approved) {
+            std.sys.Stdio.eprintln("bloodfw: note: this Git worktree points to $mdir, which is not approved for $app. Git commands will fail until you run: bloodfw allow-project $app ${quote_for_shell(mdir)}")
+        }
+    }
+
+    // Write read-only box marker.
+    let box_marker = "$sdir/in-box.$app"
+    let mk_ok = (try std.sys.Fs.write_atomic(box_marker, std.bytes.of_str("$BOX_MARKER\n").view_of())).is_ok()
+    if !mk_ok { close_fd_list(keep_fds); say("bloodfw: cannot write box marker ($box_marker); refusing to start $app"); return 1 }
+
+    // Write minimal made-up /etc.
+    let uid = std.os.current_euid() ?? 1000u32
+    let gid = std.os.current_egid() ?? 1000u32
+    let user = lookup_username(uid)
+    let etc_dir = "$sdir/etc.$app"
+    if !write_box_etc(etc_dir, uid, gid, user, real_home) {
+        close_fd_list(keep_fds)
+        say("bloodfw: cannot prepare box /etc ($etc_dir); refusing to start $app")
+        return 1
+    }
+
+    // Write read-only /etc/ssh/ssh_config if OpenSSH config exists on the host.
+    let has_sys_ssh = std.sys.Fs.exists("/etc/ssh/ssh_config") ?? false
+    let ssh_cfg = if has_sys_ssh {
+        let p_cfg = "$sdir/ssh_config.$app"
+        let (ssh_text, keys) = try {
+            let system = read_system_ssh_config()?
+            let (aliases, hosts) = device_ssh(real_home, app, p)
+            (build_box_ssh_config("/opt/bloodfw/bloodfw-gate", "$aliases$system"), hosts)
+        } catch {
+            SshRefused { why } => {
+                std.sys.Stdio.eprintln("bloodfw: SSH is turned off in this box: $why. The box will not run SSH with weaker settings than your own.")
+                (refused_box_ssh_config(), "")
+            }
+        }
+        if (try std.sys.Fs.write_atomic("$etc_dir/known_hosts", std.bytes.of_str(keys).view_of())).is_err() {
+            close_fd_list(keep_fds); say("bloodfw: cannot write SSH host keys for $app"); return 1
+        }
+        let cfg_ok = (try std.sys.Fs.write_atomic(p_cfg, std.bytes.of_str(ssh_text).view_of())).is_ok()
+        if !cfg_ok { close_fd_list(keep_fds); say("bloodfw: cannot write box SSH config ($p_cfg); refusing to start $app"); return 1 }
+        p_cfg
+    } else { "" }
+
+    // Shared interface: bind view/APP read-only when it exists; still start without it.
+    let view_cand = "$sdir/view/$app"
+    let view_dir = if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(view_cand))).ok() is .Some(st) {
+        if st.kind == .Dir { view_cand } else { "" }
+    } else { "" }
+
+    // Approved read-only tool folders: open with O_NOFOLLOW, verify no login files, bind via --ro-bind-fd.
+    let saved_tools = load_tools()
+    let tool_mounts: Vec<FdMount> = []
+    let tool_paths: Vec<str> = []
+    let tool_path_dirs: Vec<str> = []
+    for t in saved_tools {
+        if is_wrap_dir(t) || is_omarchy_dispatcher_dir(t) { continue }
+        if find_secret_in_dir(t, 0) is .Some(bad) {
+            std.sys.Stdio.eprintln("bloodfw: leaving out tool folder $t (contains login/secret file $bad)")
+            continue
+        }
+        match open_verified_dir_fd(t) {
+            .Ok(fd) => {
+                keep_fds.push(fd)
+                tool_mounts.push(FdMount { fd, dest: t.clone() })
+                tool_paths.push(t.clone())
+                let bd = tool_bin_dir(t)
+                if !bd.is_empty() && !tool_path_dirs.contains(bd) { tool_path_dirs.push(bd) }
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bloodfw: leaving out tool folder $t: $why")
+            }
+        }
+    }
+
+    // Resolve the agent's own program and share it read-only if it lives outside /usr and approved projects.
+    // Skip Omarchy's account dispatcher even if passed directly as cmd[0].
+    let exec_cmd: Vec<str> = []
+    for c in cmd { exec_cmd.push(c.clone()) }
+    let agent_src = ""
+    let agent_name = ""
+    let agent_in_project: Option<FdMount> = .None
+    if exec_cmd.len() > 0 {
+        let first = exec_cmd[0].clone()
+        let relative = first.contains("/") && !first.starts_with("/")
+        let found_host: Option<str> = if relative {
+            .Some("$cwd/$first")
+        } else if first.starts_with("/") {
+            if is_omarchy_dispatcher_file(first) { find_on_host_path(path_basename(first)) }
+            else { .Some(first.clone()) }
+        } else if !first.contains("/") {
+            find_on_host_path(first)
+        } else { .None }
+        if found_host is .Some(hp) {
+            if (try std.sys.Fs.resolve(hp)).ok() is .Some(resolved) {
+                let in_usr = is_same_or_inside(resolved, "/usr")
+                let in_proj = for a in approved { if is_same_or_inside(resolved, a) { break true } } else { false }
+                let in_tool = for tm in tool_paths { if is_same_or_inside(resolved, tm) { break true } } else { false }
+                // A project-relative link must never cause a new host file to be shared.
+                let relative_input = relative || !hp.starts_with("/")
+                if relative_input && !in_proj && !in_usr && !in_tool {
+                    close_fd_list(keep_fds)
+                    say("bloodfw: relative program is outside approved locations")
+                    return 1
+                }
+                // Preserve the launcher spelling for interpreters that discover their
+                // environment beside a symlink. Project binaries are pinned below.
+                if relative_input { exec_cmd[0] = hp.clone() }
+                if !in_usr && !in_proj && !in_tool && !is_same_or_inside(resolved, private_home) {
+                    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))).ok() is .Some(st) {
+                        if st.kind == .File {
+                            agent_src = resolved
+                            agent_name = path_basename(first)
+                            exec_cmd[0] = "/opt/bloodfw/agent/$agent_name"
+                        }
+                    }
+                } else if in_proj {
+                    // Its own program must not be writable, also when it lies in a folder the agent may write.
+                    let regular = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved))).ok() {
+                        .Some(st) => st.kind == .File && st.nlink == 1
+                        .None => false
+                    }
+                    if !regular {
+                        close_fd_list(keep_fds)
+                        say("bloodfw: project program must be a regular file with only one hard link")
+                        return 1
+                    }
+                    // Pin the directories from the project root down. A file mount alone
+                    // permits renaming its parent and replacing the original path.
+                    let parents: Vec<str> = []
+                    let parent = std.path.parent(resolved) ?? "/"
+                    // A later outer mount can hide an earlier inner one. Re-pin
+                    // every ancestor below the outermost covering approval.
+                    let top = resolved.clone()
+                    for root in approved {
+                        if root.len() < top.len() && is_same_or_inside(resolved, root) { top = root.clone() }
+                    }
+                    while parent != top {
+                        if parent == "/" || parents.len() >= 128 {
+                            close_fd_list(keep_fds)
+                            say("bloodfw: cannot pin project program path")
+                            return 1
+                        }
+                        parents.push(parent.clone())
+                        parent = std.path.parent(parent) ?? "/"
+                    }
+                    let left = parents.len()
+                    while left > 0 {
+                        left -= 1
+                        let dest = parents[left].clone()
+                        match open_verified_dir_fd(dest) {
+                            .Ok(fd) => {
+                                keep_fds.push(fd)
+                                project_mounts.push(FdMount { fd, dest })
+                            }
+                            .Err(why) => {
+                                close_fd_list(keep_fds)
+                                say("bloodfw: refusing to start $app: $why")
+                                return 1
+                            }
+                        }
+                    }
+                    match open_verified_fd(resolved, false) {
+                        .Ok(fd) => {
+                            keep_fds.push(fd)
+                            agent_in_project = .Some(FdMount { fd, dest: resolved.clone() })
+                            exec_cmd[0] = resolved
+                        }
+                        .Err(why) => {
+                            close_fd_list(keep_fds)
+                            say("bloodfw: refusing to start $app: $why")
+                            return 1
+                        }
+                    }
+                } else if first.starts_with("/") && is_omarchy_dispatcher_file(first) {
+                    exec_cmd[0] = resolved
+                }
+            } else if relative {
+                close_fd_list(keep_fds)
+                say("bloodfw: cannot resolve relative program")
+                return 1
+            }
+        }
+    }
+
+    // Collect allowlisted host environment variables; detect T3 Code launch for read-only attachments (--ro-bind-fd).
+    let host_vars = std.sys.Env.vars()
+    let extra_env = collect_box_env(app, host_vars)
+    let is_t3 = for (k, _) in extra_env { if k.starts_with("T3CODE_") { break true } } else { false }
+    let t3_attachments: Option<FdMount> = .None
+    if is_t3 {
+        let att = "$real_home/.t3/userdata/attachments"
+        if open_verified_dir_fd(att) is .Ok(fd) {
+            keep_fds.push(fd)
+            t3_attachments = .Some(FdMount { fd, dest: att })
+        }
+    }
+
+    let passes: Vec<u16> = []
+    for l in p.locals { if (l.app == app || l.app == "*") && !passes.contains(l.port) { passes.push(l.port) } }
+    let login_dir = if fw.login_scopes(p, app).len() > 0 {
+        let config = "[url \"http://127.0.0.1:18081/github.com/\"]\n    insteadOf = https://github.com/\n[http \"http://127.0.0.1:18081/\"]\n    proxy =\n    followRedirects = false\n"
+        if passes.contains(18081) || (try std.sys.Fs.write_atomic("$etc_dir/gitconfig", std.bytes.of_str(config).view_of())).is_err() {
+            close_fd_list(keep_fds); say("bloodfw: GitHub login requires free port 18081 and a writable settings folder"); return 1
+        }
+        "$sdir/logins/$app"
+    } else { "" }
+    let hide_usr_wrap = std.sys.Fs.exists("/usr/lib/blood-security-box/wrap") ?? false
+    let relaxed_codex = app == "codex"
+
+    let spec = BoxSpec {
+        app: app.clone(),
+        uid,
+        gid,
+        user,
+        real_home,
+        private_home,
+        etc_dir,
+        sock,
+        login_dir,
+        view_dir,
+        gate_alive: "$sdir/gate.alive",
+        gate_bin,
+        box_exec_bin: box_exec_bin.clone(),
+        cli_bin: me,
+        box_marker,
+        ssh_cfg,
+        runtime_dir,
+        agent_src,
+        agent_name,
+        agent_in_project,
+        mcp_bin: if std.sys.Fs.exists("$dir/bloodfw-mcp") ?? false { "$dir/bloodfw-mcp" } else { "" },
+        tool_mounts,
+        tool_path_dirs,
+        projects: project_mounts,
+        t3_attachments,
+        chdir,
+        passes,
+        has_tty,
+        relaxed_codex,
+        hide_usr_wrap,
+        extra_env,
+        cmd: exec_cmd,
+    }
+    let argv = build_box_argv(spec)
+    let env = std.sys.Env.snapshot()
+    // Close every file descriptor >= 3 except the verified mount fds we pass to bwrap.
+    close_extra_fds(keep_fds)
+    // In a terminal, Ctrl+C must reach the agent without ending the box around it.
+    let program = "/usr/bin/bwrap"
+    if has_tty {
+        let held: Vec<str> = [box_exec_bin.clone(), "--hold-keys", program.clone()]
+        for k in 1..argv.len() { held.push(argv[k].clone()) }
+        program = box_exec_bin.clone()
+        argv = held
+    }
+    let err = try { std.sys.exec_replace(program, argv, env)?; "" } catch { e => std.text.show(e) }
+    close_fd_list(keep_fds)
+    say("bloodfw: could not start bwrap: $err")
+    1
+}
+
+test "tiocsti check requires 0 and fails closed otherwise" {
+    assert tiocsti_is_blocked(.Some("0\n"))
+    assert !tiocsti_is_blocked(.Some("1\n"))
+    assert !tiocsti_is_blocked(.Some(""))
+    assert !tiocsti_is_blocked(.None)
+}
+
+test "env allowlist blocks loader, dbus, ssh, config/home overrides, GIT_SSH_COMMAND, and BLOODFW_ vars" {
+    assert !should_forward_env("claude", "BLOODFW_BYPASS")
+    assert !should_forward_env("claude", "BLOODFW_RULES")
+    assert !should_forward_env("claude", "BLOODFW_APP")
+    assert !should_forward_env("claude", "LD_PRELOAD")
+    assert !should_forward_env("claude", "LD_LIBRARY_PATH")
+    assert !should_forward_env("claude", "DBUS_SESSION_BUS_ADDRESS")
+    assert !should_forward_env("claude", "SSH_AUTH_SOCK")
+    assert !should_forward_env("claude", "GIT_SSH_COMMAND")
+    assert !should_forward_env("claude", "CLAUDE_CONFIG_DIR")
+    assert !should_forward_env("codex", "CODEX_HOME")
+    assert !should_forward_env("grok", "GROK_HOME")
+    assert !should_forward_env("claude", "BASH_ENV")
+    assert !should_forward_env("claude", "NODE_OPTIONS")
+    assert should_forward_env("claude", "TERM")
+    assert should_forward_env("claude", "COLORTERM")
+    assert should_forward_env("claude", "LANG")
+    assert should_forward_env("claude", "LC_ALL")
+    assert should_forward_env("claude", "TZ")
+    assert should_forward_env("claude", "T3CODE_THREAD_ID")
+    assert should_forward_env("claude", "CLAUDE_CODE_ENTRYPOINT")
+    assert should_forward_env("codex", "OPENAI_API_KEY")
+    assert should_forward_env("claude", "MCP_CONNECTION_NONBLOCKING")
+    assert !should_forward_env("claude", "OPENAI_API_KEY")
+    assert !should_forward_env("codex", "ANTHROPIC_API_KEY")
+    assert !should_forward_env("gemini", "XAI_API_KEY")
+}
+
+test "build_box_argv uses --bind-fd/--ro-bind-fd and enforces Landlock and terminal flags" {
+    let base = BoxSpec {
+        app: "claude",
+        uid: 1000u32,
+        gid: 1000u32,
+        user: "demo",
+        real_home: "/home/demo",
+        private_home: "/home/demo/.local/share/bloodfw/homes/claude",
+        etc_dir: "/run/user/1000/bloodfw/etc.claude",
+        sock: "/run/user/1000/bloodfw/claude.sock",
+        view_dir: "/run/user/1000/bloodfw/view/claude",
+        gate_alive: "/run/user/1000/bloodfw/gate.alive",
+        gate_bin: "/usr/lib/blood-security-box/bin/bloodfw-gate",
+        box_exec_bin: "/usr/lib/blood-security-box/bin/bloodfw-box-exec",
+        cli_bin: "/usr/lib/blood-security-box/bin/bloodfw",
+        box_marker: "/run/user/1000/bloodfw/in-box.claude",
+        ssh_cfg: "/run/user/1000/bloodfw/ssh_config.claude",
+        runtime_dir: "/run/user/1000",
+        agent_src: "/home/demo/.local/share/claude/versions/2.0",
+        agent_name: "claude",
+        tool_mounts: [FdMount { fd: 7i32, dest: "/home/demo/.cargo/bin" }],
+        tool_path_dirs: ["/home/demo/.cargo/bin"],
+        projects: [FdMount { fd: 8i32, dest: "/home/demo/work/proj" }],
+        t3_attachments: .None,
+        chdir: "/home/demo/work/proj",
+        passes: [3773u16],
+        has_tty: true,
+        relaxed_codex: false,
+        hide_usr_wrap: true,
+        extra_env: [("TERM", "xterm-256color")],
+        cmd: ["/opt/bloodfw/agent/claude", "--version"],
+    }
+    let v = build_box_argv(base)
+    assert v[0] == "bwrap"
+    assert v.contains("--unshare-net")
+    assert v.contains("--unshare-user")
+    assert v.contains("--disable-userns")
+    assert !v.contains("--new-session")
+    assert !v.contains("--dev-bind")
+    assert v.contains("--clearenv")
+    assert v.contains("--bind-fd")
+    assert v.contains("--ro-bind-fd")
+    assert v.contains(BOX_MARKER_PATH)
+    assert v.contains("/run/user/1000/bloodfw/view/claude")
+    assert !v.contains("--scope-only")
+    assert v.contains("/opt/bloodfw/bloodfw-box-exec")
+    assert v.contains("3773")
+    let codex = BoxSpec {
+        app: "codex",
+        uid: 1000u32,
+        gid: 1000u32,
+        user: "demo",
+        real_home: "/home/demo",
+        private_home: "/home/demo/.local/share/bloodfw/homes/codex",
+        etc_dir: "/run/user/1000/bloodfw/etc.codex",
+        sock: "/run/user/1000/bloodfw/codex.sock",
+        view_dir: "",
+        gate_alive: "",
+        gate_bin: "/x/bloodfw-gate",
+        box_exec_bin: "/x/bloodfw-box-exec",
+        cli_bin: "",
+        box_marker: "/run/user/1000/bloodfw/in-box.codex",
+        ssh_cfg: "",
+        runtime_dir: "/run/user/1000",
+        agent_src: "",
+        agent_name: "",
+        tool_mounts: [],
+        tool_path_dirs: [],
+        projects: [],
+        t3_attachments: .None,
+        chdir: "/home/demo",
+        passes: [],
+        has_tty: false,
+        relaxed_codex: true,
+        hide_usr_wrap: false,
+        extra_env: [],
+        cmd: ["codex", "--version"],
+    }
+    let vc = build_box_argv(codex)
+    assert vc.contains("--new-session")
+    assert !vc.contains("--disable-userns")
+    assert vc.contains("--scope-only")
+    assert !vc.contains("/etc/ssh/ssh_config")
+}

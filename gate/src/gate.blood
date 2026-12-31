@@ -1,0 +1,1168 @@
+/// Blood Firewall gate: a local HTTP CONNECT proxy. One listener per app (127.0.0.1:<port>).
+/// Every connection: read CONNECT host:port, ask the rules, check the TLS name matches, then relay.
+/// One thread, every socket non-blocking, one epoll queue. Rules file re-read every second.
+/// Logs one JSON line per connection to stdout, and publishes what it is doing (see `fw.State`).
+namespace gate
+
+pub const LOOPBACK: u32 = 2130706433
+pub const LISTEN_BASE: u64 = 4611686018427387904
+/// What one direction of a connection may hold. Two of these, and the connection itself, fit in 512 KB.
+pub const HIGH_WATER: u64 = 229376
+pub const MAX_SSH_HOLD: u64 = 65536
+/// Room for a 64 KB ClientHello cut into one-byte records, and no more.
+pub const MAX_HELLO_HOLD: u64 = 401408
+/// What both directions of a connection may hold together. A large hello leaves less room for answers.
+pub const MAX_HOLD: u64 = 458752
+pub const CHUNK: u64 = 65536
+pub const HANDSHAKE_NS: u64 = 15000000000
+pub const MAX_PER_APP: u64 = 128
+pub const MAX_TOTAL: u64 = 384
+/// Connections told 503 that are still being read out.
+pub const MAX_REFUSING: u64 = 32
+/// A token is `tag * SLOT + fd + 1`, so an event left over from a closed connection cannot reach a new one
+/// that got the same file number.
+pub const SLOT: u64 = 4294967296
+pub const TAGS: u64 = 268435456
+
+@derive(Copy, Eq)
+pub enum Phase { Head, Hello, Ssh, Relay, Await, Refuse }
+
+@derive(Copy, Eq)
+pub enum Step { Moved { n: u64 }, Blocked, Ended, Failed }
+
+@derive(Copy, Eq)
+pub enum DialResult { Connected { fd: i32, internet: bool }, Refused, DeviceChanged, ThisComputer, SelfCheckFailed, Failed }
+
+/// Linux EADDRNOTAVAIL: the address is not one of this computer's.
+pub const NOT_OUR_ADDRESS: i32 = 99
+
+pub struct Listener { pub fd: i32, pub app: str, pub pass: u16, pub at: str }
+
+/// What one app did since the gate started.
+pub struct Book { pub app: str, pub allowed: u64, pub blocked: u64, pub recent: Vec<fw.Seen> }
+
+// Door mode runs inside a jail: plain TCP on 127.0.0.1:port, each connection piped to the gate unix socket.
+
+pub struct Conn {
+    app: str, client: i32, up: i32, phase: Phase, host: str, port: u16, mode: fw.Mode,
+    inbox: std.bytes.Bytes, srv_inbox: std.bytes.Bytes, to_up: std.bytes.Bytes, to_client: std.bytes.Bytes,
+    sent_up: u64, sent_down: u64, start: u64, local: bool,
+    // Half-close, per side: `eof` = nothing more will be read from it, `shut` = nothing more will be sent to it.
+    client_eof: bool, up_eof: bool, client_shut: bool, up_shut: bool, ender: str,
+    ssh_client_ok: bool, ssh_server_ok: bool,
+    tag: u64,
+    // `checked`: internet traffic, which must start with a matching TLS name. `either`: port 22 in Shield,
+    // where an SSH line will do as well.
+    checked: bool, either: bool, hello: fw.HelloScan,
+}
+
+pub struct Gate {
+    policy: fw.Policy, rules_path: str, applied_text: str, last_seen_bad: str, has_seen_bad: bool, last_read_err: bool, last_check: u64,
+    listeners: Vec<Listener>, conns: Map<i32, Conn>, owner: Map<i32, i32>,
+    allowed: u64, denied: u64, door: str, alive_path: str, dns: Map<str, DnsEntry>,
+    // Publishing: the folder, the rules' health, what happened since the last write, and the lines to log.
+    run_dir: str, rules_error: str, books: Vec<Book>, touched: Vec<str>, lines: std.bytes.Bytes, tags: u64,
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll, std.sys.Stdio } {
+    // epoll refuses an empty interest (EINVAL): park the fd by removing it; the next watch registers it again.
+    if interest == std.sys.Interest.empty() { std.sys.Poll.deregister(mut poll, fd) ?? (); return true }
+    let token = std.sys.Token { raw: raw }
+    try { std.sys.Poll.modify(mut poll, fd, token, interest)?; true } catch {
+        std.sys.IoError { kind: _, path: _ } => try { std.sys.Poll.register(mut poll, fd, token, interest)?; true } catch {
+            err => { std.sys.Stdio.eprintln("bloodfw-gate: poll register fd $fd failed: ${std.text.show(err)}"); false }
+        },
+    }
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } { read_capped(fd, mut into, std.u64.MAX) }
+
+/// Reads without letting `into` grow past `cap`.
+pub fn read_capped(fd: i32, mut into: std.bytes.Bytes, cap: u64) -> Step needs { std.sys.Net } {
+    if into.len() >= cap { return .Blocked }
+    let room = cap - into.len()
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, if room < CHUNK { room } else { CHUNK })?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Writes as much of `buf` as the socket takes, drops what was sent. Returns bytes sent, or None on a dead socket.
+pub fn flush_buf(fd: i32, mut buf: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Option<u64> = loop (at: u64 = 0) {
+        if at == buf.len() { break .Some(at) }
+        let s: Step = try { .Moved(std.sys.Net.send_from(f, buf, at)?) } catch { err => step_of(err) }
+        match s {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Some(at),
+            _ => break .None,
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if r is .Some(n) { buf.consume(n) }
+    r
+}
+
+/// A host safe to print inside JSON.
+pub fn safe(h: str) -> str { fw.normalize_host(h) ?? "invalid" }
+
+pub fn wall_seconds() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }
+
+fn book_of(mut g: Gate, app: str) -> u64 {
+    for i in 0..g.books.len() { if g.books[i].app == app { return i } }
+    g.books.push(Book { app: app.clone(), allowed: 0, blocked: 0, recent: [] })
+    g.books.len() - 1
+}
+
+/// Count a connection, remember it for its app's view, and queue its log line. The line is written after the
+/// state, so whoever sees it also sees the count.
+pub fn log(mut g: Gate, app: str, host: str, port: u16, verdict: str, reason: str, up: u64, down: u64, ms: u64) needs { std.sys.Clock } {
+    let ts = wall_seconds()
+    let line = "{\"app\":\"$app\",\"host\":\"${safe(host)}\",\"port\":$port,\"verdict\":\"$verdict\",\"reason\":\"$reason\",\"up\":$up,\"down\":$down,\"ms\":$ms,\"ts\":$ts}\n"
+    g.lines.push_str(line)
+    // A connection that hung up before asking for anything is not one that was allowed.
+    if verdict != "deny" && host.is_empty() { return }
+    let i = book_of(mut g, app)
+    if verdict == "deny" { g.books[i].blocked = g.books[i].blocked + 1 } else { g.books[i].allowed = g.books[i].allowed + 1 }
+    g.books[i].recent.push(fw.Seen { host: safe(host), port: port.to_u64(), verdict: verdict.clone(), reason: reason.clone(), ts })
+    if g.books[i].recent.len() >= 2 * fw.STATE_RECENT { g.books[i].recent = g.books[i].recent.slice(fw.STATE_RECENT, g.books[i].recent.len()) }
+    if !g.touched.contains(app) { g.touched.push(app.clone()) }
+}
+
+pub fn mode_name(m: fw.Mode) -> str { fw.mode_text(m) }
+
+/// Dial host:port. Blocking DNS and connect (5 s cap); returns a raw non-blocking fd or -1.
+pub struct DnsEntry { pub ips: Vec<str>, pub until: u64 }
+
+pub const DNS_TTL_NS: u64 = 60000000000
+
+/// DNS answers kept for 60 s, so repeat connections skip the (blocking) lookup.
+/// Caches IP addresses only, never policy decisions.
+pub fn resolve_cached(mut cache: Map<str, DnsEntry>, host: str) -> Vec<str> needs { std.sys.Dns, std.sys.Clock } {
+    let key = fw.normalize_host(host) ?? host.clone()
+    if fw.parse_ip(key) is .Some(ip) { return [fw.ip_text(ip)] }
+    let now = std.sys.Clock.now()
+    let hit: Vec<str> = []
+    let fresh = false
+    if cache.lookup(key) is .Some(e) { if e.until > now { fresh = true; for ip in e.ips { hit.push(ip.clone()) } } }
+    if fresh { return hit }
+    let ips = std.sys.Dns.resolve(key) ?? []
+    if ips.len() > 0 {
+        let keep: Vec<str> = []
+        for ip in ips { keep.push(ip.clone()) }
+        if cache.len() > 4096 { cache.clear() }
+        cache.insert(key, DnsEntry { ips: keep, until: now + DNS_TTL_NS })
+    }
+    ips
+}
+
+pub fn forget(mut cache: Map<str, DnsEntry>, host: str) {
+    let _ = cache.remove(fw.normalize_host(host) ?? host.clone())
+}
+
+/// Is `ip` an address of this computer? The kernel only lets a socket bind to its own addresses, so bind a
+/// UDP socket to it: nothing is sent. None when the kernel gave no clear answer.
+pub fn this_computer(ip: std.sys.IpAddr) -> Option<bool> needs { std.sys.Net } {
+    let plain = match ip {
+        .V6(v6) => if fw.ipv4_mapped_v6(v6.octets()) is .Some(o) { std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(o)) } else { ip }
+        .V4(_) => ip
+    }
+    try {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.from_ip(plain, 0))?
+        std.sys.Net.close_quiet(move fd)
+        .Some(true)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .Other(NOT_OUR_ADDRESS) { .Some(false) } else { .None }
+    }
+}
+
+/// SSH from a box into the computer it runs on is a shell outside the box. True for the ports and modes where
+/// that is refused; `local APP PORT` keeps its meaning, which is loopback only.
+pub fn guards_self(policy: fw.Policy, app: str, port: u16) -> bool {
+    let mode = fw.mode_for(policy, app)
+    port == 22 && (mode == .Shield || mode == .Strict)
+}
+
+pub fn dial(mut cache: Map<str, DnsEntry>, policy: fw.Policy, app: str, host: str, port: u16) -> DialResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    // A pinned name is looked up fresh every time, so a moved device is seen at once.
+    if fw.has_pinned_rule(policy, app, host, port) { forget(mut cache, host) }
+    let own = false
+    let unsure = false
+    let ips = resolve_cached(mut cache, host)
+    let allowed: Vec<std.sys.SocketAddr> = []
+    let refused_any = false
+    for ip_s in ips {
+        let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(ip_s, port)?) } catch { std.Malformed { .. } => .None }
+        let .Some(addr) = parsed else { continue }
+        if fw.decide_resolved_ip(policy, app, host, addr.ip(), port) == .Allow {
+            // The last look, at the address that would really be dialed.
+            if guards_self(policy, app, port) && !(fw.is_loopback_ip(addr.ip()) && fw.local_ok(policy, app, host, port)) {
+                match this_computer(addr.ip()) {
+                    .Some(mine) => { if mine { own = true; continue } }
+                    .None => { unsure = true; continue }
+                }
+            }
+            allowed.push(addr)
+        } else {
+            refused_any = true
+        }
+    }
+    if allowed.len() == 0 {
+        if own { return .ThisComputer }
+        if unsure { return .SelfCheckFailed }
+        if refused_any {
+            return if fw.has_pinned_rule(policy, app, host, port) { .DeviceChanged } else { .Refused }
+        }
+        return .Failed
+    }
+    for a in allowed {
+        let got: i32 = try {
+            let fd = std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+            let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            let raw = std.os.into_raw(move fd)
+            if nb { raw } else { close_fd(raw); -1 }
+        } catch { std.sys.IoError { .. } => -1 }
+        if got >= 0 { return .Connected { fd: got, internet: !fw.is_private_ip(a.ip()) } }
+    }
+    .Failed
+}
+
+pub fn now_ms(start: u64) -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    if t > start { (t - start) / 1000000 } else { 0 }
+}
+
+/// Close both sides of a connection and log it.
+pub fn finish(mut g: Gate, mut poll: std.sys.Poller, move c: Conn, verdict: str, reason: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if g.door.is_empty() { log(mut g, c.app, c.host, c.port, verdict, reason, c.sent_up, c.sent_down, now_ms(c.start)) }
+    drop_conn(mut g, mut poll, move c)
+}
+
+/// Close both sides without a log line.
+pub fn drop_conn(mut g: Gate, mut poll: std.sys.Poller, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    let _ = g.owner.remove(c.client)
+    std.sys.Poll.deregister(mut poll, c.client) ?? ()
+    close_fd(c.client)
+    if c.up >= 0 {
+        let _ = g.owner.remove(c.up)
+        std.sys.Poll.deregister(mut poll, c.up) ?? ()
+        close_fd(c.up)
+    }
+}
+
+pub fn deny_reply(fd: i32, text: str) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let _ = flush_buf(fd, mut b)
+}
+
+fn say_event(name: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("{\"event\":\"$name\"}\n").view_of()) ?? ()
+}
+
+/// Re-read the rules file at most once a second; swap in new rules only if the whole file reads and parses.
+/// True when new rules took over.
+pub fn maybe_reload(mut g: Gate) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let t = std.sys.Clock.now()
+    if t - g.last_check < 1000000000 && g.last_check != 0 { return false }
+    g.last_check = t
+    if !g.alive_path.is_empty() { std.sys.write_text(g.alive_path, "${wall_seconds()}\n") ?? () }
+    let read_res: Option<str> = try { .Some(std.sys.Fs.read_text(g.rules_path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(text) = read_res else {
+        g.rules_error = if std.sys.Fs.exists(g.rules_path) ?? true { fw.RULES_UNREADABLE } else { fw.RULES_MISSING }
+        if !g.last_read_err {
+            g.last_read_err = true
+            g.has_seen_bad = false
+            g.last_seen_bad = ""
+            say_event("rules-rejected-kept-old")
+        }
+        return false
+    }
+    if !g.last_read_err && !g.has_seen_bad && text == g.applied_text { g.rules_error = ""; return false }
+    if !g.last_read_err && g.has_seen_bad && text == g.last_seen_bad { return false }
+    let error = fw.rules_error(text)
+    g.policy = fw.reload(move g.policy, text)
+    g.rules_error = error.clone()
+    g.last_read_err = false
+    if error.is_empty() {
+        g.applied_text = text
+        g.has_seen_bad = false
+        g.last_seen_bad = ""
+        say_event("rules-loaded")
+        return true
+    }
+    g.has_seen_bad = true
+    g.last_seen_bad = text
+    say_event("rules-rejected-kept-old")
+    false
+}
+
+/// Close every connection, working or waiting, of an app that is now Offline.
+pub fn close_offline(mut g: Gate, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let keys: Vec<i32> = []
+    for k in g.conns.keys_view() { keys.push(k) }
+    for k in keys {
+        let .Some(c) = g.conns.remove(k) else { continue }
+        if c.phase != .Refuse && fw.mode_for(g.policy, c.app) == .Offline { finish(mut g, mut poll, move c, "deny", "mode-offline") }
+        else { g.conns.insert(k, move c) }
+    }
+}
+
+// ---------- what the gate publishes ----------
+
+/// A folder only its owner can enter. A step that fails shows up when the state is written.
+fn private_dir(path: str) needs { std.os.Libc, std.sys.Fs } {
+    // It is often there already.
+    let _ = (try std.os.mkdir(path, 448)).is_ok()
+    let fd: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .None }
+    match move fd {
+        .Some(f) => {
+            let raw = std.os.into_raw(move f)
+            let _ = (try std.os.fchmod(raw, 448)).is_ok()
+            std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        }
+        .None => {}
+    }
+}
+
+pub fn make_run_dirs(g: Gate) needs { std.os.Libc, std.sys.Fs } {
+    private_dir(g.run_dir)
+    private_dir("${g.run_dir}/view")
+    for l in g.listeners { if fw.is_app_name(l.app) { private_dir("${g.run_dir}/view/${l.app}") } }
+}
+
+fn state_of_app(g: Gate, app: str) -> fw.AppState {
+    let open: u64 = 0
+    for k in g.conns.keys_view() {
+        if g.conns.get_view(k) is .Some(c) { if c.app == app && c.phase != .Refuse { open += 1 } }
+    }
+    let a = fw.AppState { app: app.clone(), mode: fw.mode_for(g.policy, app), open, allowed: 0, blocked: 0 }
+    for b in g.books { if b.app == app { a.allowed = b.allowed; a.blocked = b.blocked } }
+    a
+}
+
+fn empty_state(g: Gate) -> fw.State needs { std.sys.Clock } {
+    fw.State { time: wall_seconds(), gate: fw.GATE_VERSION, rules_ok: g.rules_error.is_empty(), error: g.rules_error.clone(),
+        listeners: [], apps: [], rules_lines: [], recent: [], default_mode: fw.mode_text(g.policy.default_mode) }
+}
+
+/// Each file is written beside itself and renamed over, so a reader never sees half of one.
+fn put_state(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())).is_err() { std.sys.Stdio.eprintln("bloodfw-gate: cannot write $path") }
+}
+
+/// The full state, and the view of every app in `views`.
+pub fn publish(g: Gate, views: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let apps = fw.known_apps()
+    for l in g.listeners { if !apps.contains(l.app) { apps.push(l.app.clone()) } }
+    for m in g.policy.modes { if m.app != "*" && !apps.contains(m.app) { apps.push(m.app.clone()) } }
+    let full = empty_state(g)
+    for l in g.listeners { full.listeners.push(fw.Listening { app: l.app.clone(), at: l.at.clone() }) }
+    for a in apps { full.apps.push(state_of_app(g, a)) }
+    put_state("${g.run_dir}/state.json", fw.encode_state(full, false))
+    for app in views {
+        if !fw.is_app_name(app) { continue }
+        let one = empty_state(g)
+        for l in g.listeners { if l.app == app { one.listeners.push(fw.Listening { app: l.app.clone(), at: l.at.clone() }) } }
+        one.apps.push(state_of_app(g, app))
+        one.rules_lines = fw.app_lines(g.applied_text, app)
+        for b in g.books {
+            if b.app != app { continue }
+            let from = if b.recent.len() > fw.STATE_RECENT { b.recent.len() - fw.STATE_RECENT } else { 0 }
+            for k in from..b.recent.len() {
+                let x = b.recent[k]
+                one.recent.push(fw.Seen { host: x.host.clone(), port: x.port, verdict: x.verdict.clone(), reason: x.reason.clone(), ts: x.ts })
+            }
+        }
+        put_state("${g.run_dir}/view/$app/state.json", fw.encode_state(one, true))
+    }
+}
+
+/// Publish when something happened or a second has passed, then write the queued log lines.
+pub fn report(mut g: Gate, tick: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if !g.door.is_empty() { return }
+    if tick || g.touched.len() > 0 {
+        let views: Vec<str> = []
+        if tick { for l in g.listeners { views.push(l.app.clone()) } } else { for a in g.touched { views.push(a.clone()) } }
+        publish(g, views)
+        g.touched.clear()
+    }
+    if g.lines.len() > 0 {
+        std.sys.Stdio.write_out(g.lines.view_of()) ?? ()
+        g.lines.clear()
+    }
+}
+
+/// Move a connection forward after new bytes arrived. Returns the conn if still open.
+pub fn advance(mut g: Gate, mut poll: std.sys.Poller, move c: Conn) -> Option<Conn> needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    if c.phase == .Head {
+        match fw.parse_connect(c.inbox.view_of()) {
+            .Need => return .Some(c),
+            .Bad => {
+                deny_reply(c.client, "HTTP/1.1 400 Bad Request\r\n\r\n")
+                g.denied += 1
+                finish(mut g, mut poll, move c, "deny", "bad-request")
+                return .None
+            }
+            .Ok { req, len } => {
+                c.host = req.host.clone()
+                c.port = req.port
+                c.mode = fw.mode_for(g.policy, c.app)
+                c.local = fw.local_ok(g.policy, c.app, c.host, c.port)
+                if fw.decide_port(g.policy, c.app, c.host, c.port) == .Deny {
+                    // Say "this computer" when that is plain without looking a name up.
+                    let own = guards_self(g.policy, c.app, c.port) && (fw.is_own_literal(c.host)
+                        || (if fw.parse_ip(c.host) is .Some(ip) { this_computer(ip) ?? false } else { false }))
+                    if own {
+                        deny_reply(c.client, "HTTP/1.1 403 Forbidden\r\nX-BloodFW-Reason: this-computer\r\n\r\n")
+                        g.denied += 1
+                        finish(mut g, mut poll, move c, "deny", "this-computer")
+                        return .None
+                    }
+                    deny_reply(c.client, "HTTP/1.1 403 Forbidden\r\n\r\n")
+                    g.denied += 1
+                    let why = "rules-${mode_name(c.mode)}"
+                    // A bare public address is closed until a rule names it and its port.
+                    if c.mode != .Offline && !fw.is_denied(g.policy, c.app, c.host) && (if fw.parse_ip(c.host) is .Some(ip) { !fw.is_private_ip(ip) } else { false }) {
+                        why = "ip-needs-rule"
+                    }
+                    finish(mut g, mut poll, move c, "deny", why)
+                    return .None
+                }
+                let internet = false
+                let up = match dial(mut g.dns, g.policy, c.app, c.host, c.port) {
+                    .Connected { fd, internet: far } => { if c.host == "github.com" { no_delay(fd) }; internet = far; fd }
+                    .DeviceChanged => {
+                        deny_reply(c.client, "HTTP/1.1 403 Forbidden\r\nX-BloodFW-Reason: device-changed\r\n\r\n")
+                        g.denied += 1
+                        finish(mut g, mut poll, move c, "deny", "device-changed")
+                        return .None
+                    }
+                    .Refused => {
+                        deny_reply(c.client, "HTTP/1.1 403 Forbidden\r\n\r\n")
+                        g.denied += 1
+                        finish(mut g, mut poll, move c, "deny", "private-address")
+                        return .None
+                    }
+                    .ThisComputer => {
+                        deny_reply(c.client, "HTTP/1.1 403 Forbidden\r\nX-BloodFW-Reason: this-computer\r\n\r\n")
+                        g.denied += 1
+                        finish(mut g, mut poll, move c, "deny", "this-computer")
+                        return .None
+                    }
+                    .SelfCheckFailed => {
+                        deny_reply(c.client, "HTTP/1.1 403 Forbidden\r\nX-BloodFW-Reason: self-check-failed\r\n\r\n")
+                        g.denied += 1
+                        finish(mut g, mut poll, move c, "deny", "self-check-failed")
+                        return .None
+                    }
+                    .Failed => {
+                        deny_reply(c.client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                        finish(mut g, mut poll, move c, "allow", "dial-failed")
+                        return .None
+                    }
+                }
+                c.up = up
+                g.owner.insert(up, c.client)
+                // Looking up and connecting hold the loop, so look at the clock again.
+                if late(c) { finish(mut g, mut poll, move c, "deny", "timeout"); return .None }
+                c.inbox.consume(len)
+                c.to_client.push_str("HTTP/1.1 200 Connection Established\r\n\r\n")
+                c.phase = if fw.is_ssh_opened(g.policy, c.app, c.host, c.port) { Phase.Ssh } else { Phase.Hello }
+                // Off and `local` are not checked, nor is a public address that a rule names outright.
+                if c.mode == .Off || c.local || (c.phase == .Hello && internet && fw.parse_ip(c.host).is_some()) { c.phase = .Relay; g.allowed += 1 }
+                else if c.phase == .Hello && internet {
+                    c.checked = true
+                    if c.port == 22 && c.mode == .Shield { c.phase = .Ssh; c.either = true }
+                }
+                if c.phase == .Relay { c.to_up = std.mem.replace(mut c.inbox, std.bytes.Bytes.new()) }
+            }
+        }
+    }
+    if c.phase == .Await {
+        let v = c.inbox.view_of()
+        let n = v.len()
+        let end: u64 = 0
+        let i: u64 = 0
+        while i + 3 < n && end == 0 { if v[i] == 13 && v[i + 1] == 10 && v[i + 2] == 13 && v[i + 3] == 10 { end = i + 4 } else { i += 1 } }
+        if end == 0 {
+            if n > 4096 { finish(mut g, mut poll, move c, "deny", "door-bad-reply"); return .None }
+            return .Some(c)
+        }
+        let ok = n >= 12 && v[9] == 50 && v[10] == 48 && v[11] == 48
+        if !ok { finish(mut g, mut poll, move c, "deny", "door-refused"); return .None }
+        c.inbox.consume(end)
+        c.to_client.push_bytes(c.inbox.view_of())
+        c.inbox.clear()
+        c.phase = .Relay
+    }
+    // Port 22 without an SSH rule: TLS or SSH, told apart by the app's first byte.
+    if c.phase == .Ssh && c.either && !c.ssh_client_ok && c.inbox.len() > 0 {
+        let first = c.inbox.view_of()[0]
+        if first == 22 && !c.ssh_server_ok { c.phase = .Hello; c.srv_inbox.clear() }
+        else if first != 83 {
+            g.denied += 1
+            finish(mut g, mut poll, move c, "deny", "not-tls")
+            return .None
+        }
+    }
+    if c.phase == .Ssh {
+        if !c.ssh_client_ok && c.inbox.len() > 0 {
+            match fw.parse_ssh_banner(c.inbox.view_of(), false) {
+                .Need => {}
+                .Bad => {
+                    g.denied += 1
+                    finish(mut g, mut poll, move c, "deny", "bad-ssh")
+                    return .None
+                }
+                .Ok { len } => {
+                    let v = c.inbox.view_of()
+                    for k in 0..len { c.to_up.push_byte(v[k]) }
+                    c.inbox.consume(len)
+                    c.ssh_client_ok = true
+                }
+            }
+        }
+        if !c.ssh_server_ok && c.srv_inbox.len() > 0 {
+            match fw.parse_ssh_banner(c.srv_inbox.view_of(), true) {
+                .Need => {}
+                .Bad => {
+                    g.denied += 1
+                    finish(mut g, mut poll, move c, "deny", "bad-ssh")
+                    return .None
+                }
+                .Ok { len } => {
+                    let v = c.srv_inbox.view_of()
+                    for k in 0..len { c.to_client.push_byte(v[k]) }
+                    c.srv_inbox.consume(len)
+                    c.ssh_server_ok = true
+                }
+            }
+        }
+        if c.ssh_client_ok && c.ssh_server_ok {
+            if late(c) { finish(mut g, mut poll, move c, "deny", "timeout"); return .None }
+            c.to_up.push_bytes(c.inbox.view_of())
+            c.inbox.clear()
+            c.to_client.push_bytes(c.srv_inbox.view_of())
+            c.srv_inbox.clear()
+            c.phase = .Relay
+            g.allowed += 1
+        }
+        return .Some(c)
+    }
+    if c.phase == .Hello {
+        let h = fw.scan_hello(mut c.hello, c.inbox.view_of())
+        let why = if h is .Need {
+            if c.inbox.len() < MAX_HELLO_HOLD { return .Some(c) }
+            Option.Some("hello-too-large")
+        } else if c.checked { fw.hello_refusal(c.host, h) } else { fw.private_hello_refusal(c.mode, c.host, h) }
+        if why is .Some(reason) {
+            g.denied += 1
+            finish(mut g, mut poll, move c, "deny", reason)
+            return .None
+        }
+        if late(c) { finish(mut g, mut poll, move c, "deny", "timeout"); return .None }
+        release(mut g, mut c)
+    }
+    .Some(c)
+}
+
+/// The hello passed: hand the held bytes on as they came.
+fn release(mut g: Gate, mut c: Conn) {
+    c.to_up = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+    c.hello = fw.HelloScan.new()
+    c.phase = .Relay
+    g.allowed += 1
+}
+
+/// Past the time a request and its hello have.
+fn late(c: Conn) -> bool needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    t > c.start && t - c.start >= HANDSHAKE_NS
+}
+
+/// End our sending direction; the other direction stays open.
+pub fn shut_write(fd: i32) needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let _ = try { std.os.shutdown_write(f)?; true } catch { std.os.Errno { .. } => false }
+    let _ = std.os.into_raw(move f)
+}
+
+/// True when the socket is gone in both directions (or broken), which a plain half-close is not.
+pub fn gone(fd: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd, 0)
+    let asked: bool = try { let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)?; true } catch { std.os.Errno { .. } => false }
+    asked && (batch.items[0].revents & 24) != 0
+}
+
+pub fn ended_by(mut c: Conn, is_client: bool) {
+    if c.ender.is_empty() { c.ender = if is_client { "client-closed" } else { "server-closed" } }
+}
+
+/// One side can no longer be written to: drop what was meant for it and stop reading the other side.
+/// What it already sent is still delivered.
+pub fn lose(mut c: Conn, is_client: bool) {
+    ended_by(mut c, is_client)
+    if is_client {
+        c.client_shut = true
+        c.to_client.clear()
+        c.up_eof = true
+    } else {
+        c.up_shut = true
+        c.to_up.clear()
+        c.client_eof = true
+    }
+}
+
+/// Flush both directions, pass a finished direction's end on, and set what each socket should wait for.
+pub fn pump(mut g: Gate, mut poll: std.sys.Poller, move c: Conn) -> Option<Conn> needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if c.phase == .Refuse {
+        if flush_buf(c.client, mut c.to_client).is_none() { drop_conn(mut g, mut poll, move c); return .None }
+        if c.to_client.len() == 0 && !c.client_shut { shut_write(c.client); c.client_shut = true }
+        let wi = if c.to_client.len() > 0 { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if !watch(mut poll, c.client, token(c, c.client), wi) { drop_conn(mut g, mut poll, move c); return .None }
+        return .Some(c)
+    }
+    if c.to_client.len() > 0 {
+        match flush_buf(c.client, mut c.to_client) {
+            .Some(n) => { if c.phase == .Relay { c.sent_down += n } }
+            .None => lose(mut c, true),
+        }
+    }
+    if c.up >= 0 && c.to_up.len() > 0 {
+        match flush_buf(c.up, mut c.to_up) {
+            .Some(n) => { c.sent_up += n }
+            .None => lose(mut c, false),
+        }
+    }
+    if c.phase == .Relay {
+        if c.client_eof && c.to_up.len() == 0 && !c.up_shut { shut_write(c.up); c.up_shut = true }
+        if c.up_eof && c.to_client.len() == 0 && !c.client_shut { shut_write(c.client); c.client_shut = true }
+        if c.client_shut && c.up_shut {
+            let why = c.ender.clone()
+            finish(mut g, mut poll, move c, "allow", why)
+            return .None
+        }
+    } else if c.client_shut || c.up_shut {
+        // A hello cut off half way is not one.
+        if c.client_shut && c.phase == .Hello && c.checked && c.inbox.len() > 0 {
+            g.denied += 1
+            finish(mut g, mut poll, move c, "deny", "bad-tls")
+            return .None
+        }
+        finish(mut g, mut poll, move c, "allow", "closed-early")
+        return .None
+    }
+    let room = match c.phase {
+        .Ssh => c.inbox.len() < MAX_SSH_HOLD,
+        .Hello => c.inbox.len() < MAX_HELLO_HOLD,
+        .Head => c.inbox.len() < HIGH_WATER,
+        _ => c.to_up.len() < HIGH_WATER,
+    }
+    let ci = if !c.client_eof && room { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    let ci2 = if c.to_client.len() > 0 { ci.with(.Writable) } else { ci }
+    if !watch(mut poll, c.client, token(c, c.client), ci2) { finish(mut g, mut poll, move c, "allow", "poll-failed"); return .None }
+    if c.up >= 0 {
+        // Until internet traffic has said hello, the server is not listened to.
+        let listen = listens(c)
+        let ui = if !c.up_eof && listen && c.to_client.len() < answer_room(c) && (c.phase != .Ssh || c.srv_inbox.len() < MAX_SSH_HOLD) { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+        let ui2 = if c.to_up.len() > 0 { ui.with(.Writable) } else { ui }
+        if !watch(mut poll, c.up, token(c, c.up), ui2) { finish(mut g, mut poll, move c, "allow", "poll-failed"); return .None }
+    }
+    .Some(c)
+}
+
+/// Whether the server is read from. Not while a hello is awaited from the app: on the internet none has come yet, and
+/// on a private address one has begun.
+fn listens(c: Conn) -> bool { c.phase != .Hello || (!c.checked && c.inbox.len() == 0) }
+
+/// How much answer may be held, given what is still held for the server.
+fn answer_room(c: Conn) -> u64 {
+    let other = c.to_up.len() + c.inbox.len()
+    let left = if other < MAX_HOLD { MAX_HOLD - other } else { 0 }
+    if left < HIGH_WATER { left } else { HIGH_WATER }
+}
+
+fn token(c: Conn, fd: i32) -> u64 { c.tag * SLOT + fd.to_u64() + 1 }
+
+pub fn on_event(mut g: Gate, mut poll: std.sys.Poller, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let fd = (ev.token.raw % SLOT - 1).to_i32()
+    let .Some(cfd) = g.owner.lookup(fd) else { return }
+    let .Some(c) = g.conns.remove(cfd) else { return }
+    if c.tag != ev.token.raw / SLOT { g.conns.insert(cfd, move c); return }
+    if c.phase == .Refuse {
+        // Read away what the refused app sends, until it hangs up.
+        let gone_now = ev.readable && (match read_some(fd, mut c.inbox) { .Ended | .Failed => true, _ => false })
+        c.inbox.clear()
+        if gone_now || ev.error { drop_conn(mut g, mut poll, move c); return }
+        let .Some(c4) = pump(mut g, mut poll, move c) else { return }
+        g.conns.insert(cfd, move c4)
+        return
+    }
+    let is_client = fd == c.client
+    let was_eof = if is_client { c.client_eof } else { c.up_eof }
+    if ev.readable && !was_eof {
+        let s = if is_client {
+            if c.phase == .Relay || c.phase == .Await { read_capped(fd, mut c.to_up, HIGH_WATER) }
+            else { read_capped(fd, mut c.inbox, if c.phase == .Hello { MAX_HELLO_HOLD } else if c.phase == .Ssh { MAX_SSH_HOLD } else { HIGH_WATER }) }
+        } else if c.phase == .Await { read_capped(fd, mut c.inbox, HIGH_WATER) }
+        else if c.phase == .Ssh { read_capped(fd, mut c.srv_inbox, MAX_SSH_HOLD) }
+        else if !listens(c) { Step.Blocked }
+        else { let cap = answer_room(c); read_capped(fd, mut c.to_client, cap) }
+        // A private service that speaks first is not a TLS server waiting for a hello: let it through.
+        if !is_client && c.phase == .Hello && !c.checked && c.inbox.len() == 0 && s is .Moved(_) { release(mut g, mut c) }
+        match s {
+            .Ended | .Failed => {
+                if c.phase == .Ssh {
+                    let bad_c = is_client && !c.ssh_client_ok && c.inbox.len() > 0
+                    let bad_s = !is_client && !c.ssh_server_ok && c.srv_inbox.len() > 0
+                    if bad_c || bad_s {
+                        g.denied += 1
+                        finish(mut g, mut poll, move c, "deny", "bad-ssh")
+                        return
+                    }
+                }
+                // A hello cut off half way is not one.
+                if is_client && c.phase == .Hello && c.checked && c.inbox.len() > 0 {
+                    g.denied += 1
+                    finish(mut g, mut poll, move c, "deny", "bad-tls")
+                    return
+                }
+                // A side that has said all it must before the relay starts may stop sending and still listen.
+                let may_half = s is .Ended && (c.phase == .Relay || (c.phase == .Await && is_client)
+                    || (c.phase == .Ssh && (if is_client { c.ssh_client_ok } else { c.ssh_server_ok })))
+                if may_half || c.phase == .Relay {
+                    ended_by(mut c, is_client)
+                    if is_client { c.client_eof = true } else { c.up_eof = true }
+                    if s is .Failed { lose(mut c, is_client) }
+                } else {
+                    // push out what we have, then close
+                    if c.to_client.len() > 0 { let _ = flush_buf(c.client, mut c.to_client) }
+                    if c.up >= 0 && c.to_up.len() > 0 { let _ = flush_buf(c.up, mut c.to_up) }
+                    // An early close is the app hanging up, not a firewall block.
+                    finish(mut g, mut poll, move c, "allow", "closed-early")
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    if ev.hangup || ev.error {
+        let is_shut = if is_client { c.client_shut } else { c.up_shut }
+        if !is_shut && gone(fd) { lose(mut c, is_client) }
+    }
+    let .Some(c2) = advance(mut g, mut poll, move c) else { return }
+    let .Some(c3) = pump(mut g, mut poll, move c2) else { return }
+    g.conns.insert(cfd, move c3)
+}
+
+/// A half-closed side with nothing left to send is not watched, so look now and then for one that
+/// has since gone completely, and close its connection.
+pub fn sweep(mut g: Gate, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let keys: Vec<i32> = []
+    for k in g.conns.keys_view() { keys.push(k) }
+    for k in keys {
+        let .Some(c) = g.conns.remove(k) else { continue }
+        if c.phase == .Refuse {
+            let t = std.sys.Clock.now()
+            if t > c.start && t - c.start >= 1000000000 { drop_conn(mut g, mut poll, move c) } else { g.conns.insert(k, move c) }
+            continue
+        }
+        if c.phase != .Relay && late(c) { finish(mut g, mut poll, move c, "deny", "timeout"); continue }
+        if c.client_eof && !c.client_shut && gone(c.client) { lose(mut c, true) }
+        if c.up >= 0 && c.up_eof && !c.up_shut && gone(c.up) { lose(mut c, false) }
+        let .Some(c2) = pump(mut g, mut poll, move c) else { continue }
+        g.conns.insert(k, move c2)
+    }
+}
+
+/// Connect to a unix socket, non-blocking. Raw fd or -1.
+pub fn dial_unix(path: str) -> i32 needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        let raw = std.os.into_raw(move fd)
+        if nb { raw } else { close_fd(raw); -1 }
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+/// How many connections are open: (this app, all apps).
+fn open_now(g: Gate, app: str) -> (u64, u64, u64) {
+    let mine: u64 = 0
+    let all: u64 = 0
+    let refusing: u64 = 0
+    for k in g.conns.keys_view() {
+        let .Some(c) = g.conns.get_view(k) else { continue }
+        if c.phase == .Refuse { refusing += 1; continue }
+        all += 1
+        if c.app == app { mine += 1 }
+    }
+    (mine, all, refusing)
+}
+
+/// IPPROTO_TCP / TCP_NODELAY. Do not wait for delayed ACKs between small Git messages.
+fn no_delay(raw: i32) needs { std.os.Libc, std.sys.Stdio } {
+    let fd = std.os.from_raw(raw)
+    if (try std.os.set_option(fd, 6, 1, 1)).is_err() {
+        std.sys.Stdio.eprintln("bloodfw: TCP_NODELAY unavailable, using normal buffering for Git")
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+pub fn accept_all(mut g: Gate, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Unix, std.sys.Stdio, std.os.Libc } {
+    let lfd = g.listeners[idx].fd
+    loop {
+        let l = std.os.from_raw(lfd)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { kind: _, path: _ } => .None }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                let app = g.listeners[idx].app.clone()
+                if app == "git-login" { no_delay(fd) }
+                let (mine, all, refusing) = open_now(g, app)
+                let full = g.door.is_empty() && (mine >= MAX_PER_APP || all >= MAX_TOTAL)
+                let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                if full {
+                    log(mut g, app, "", 0, "deny", "too-many", 0, 0, 0)
+                    if refusing >= MAX_REFUSING { deny_reply(fd, busy); close_fd(fd); continue }
+                }
+                let up = if g.door.is_empty() { -1 } else if app == "git-login" { dial_unix("/opt/bloodfw/login/git.sock") } else { dial_unix(g.door) }
+                if !g.door.is_empty() && up < 0 { close_fd(fd); continue }
+                g.tags = (g.tags + 1) % TAGS
+                let pass = g.listeners[idx].pass
+                let ph = if full { Phase.Refuse } else if up < 0 { Phase.Head } else if pass > 0 { Phase.Await } else { Phase.Relay }
+                let c = Conn {
+                    app, client: fd, up, phase: ph, host: "", port: 0, mode: .Shield,
+                    inbox: std.bytes.Bytes.new(), srv_inbox: std.bytes.Bytes.new(), to_up: std.bytes.Bytes.new(), to_client: std.bytes.Bytes.new(),
+                    sent_up: 0, sent_down: 0, start: std.sys.Clock.now(), local: false,
+                    ssh_client_ok: false, ssh_server_ok: false,
+                    client_eof: false, up_eof: false, client_shut: false, up_shut: false, ender: "",
+                    tag: g.tags, checked: false, either: false, hello: fw.HelloScan.new(),
+                }
+                if pass > 0 { c.to_up.push_str("CONNECT 127.0.0.1:$pass HTTP/1.1\r\nHost: 127.0.0.1:$pass\r\n\r\n") }
+                if full { c.to_client.push_str(busy) }
+                g.owner.insert(fd, fd)
+                if up >= 0 { g.owner.insert(up, fd) }
+                // `pump` registers both sides, and closes both if it cannot.
+                let .Some(ready) = pump(mut g, mut poll, move c) else { continue }
+                g.conns.insert(fd, move ready)
+                continue
+            },
+        }
+    }
+}
+
+pub fn run(mut g: Gate, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    if g.door.is_empty() { make_run_dirs(g) }
+    for i in 0..g.listeners.len() {
+        if !watch(mut poll, g.listeners[i].fd, LISTEN_BASE + i, std.sys.Interest.of(.Readable)) { return std.sys.io(std.sys.IoKind.Invalid, "listener") }
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let swept: u64 = 0
+    loop {
+        let changed = g.door.is_empty() && maybe_reload(mut g)
+        if changed { close_offline(mut g, mut poll) }
+        let now = std.sys.Clock.now()
+        let tick = now - swept >= 1000000000
+        if tick {
+            swept = now
+            sweep(mut g, mut poll)
+        }
+        // Before waiting, so the state is there at once and after every batch of events.
+        report(mut g, tick || changed)
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(500000000))?
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw >= LISTEN_BASE { accept_all(mut g, mut poll, ev.token.raw - LISTEN_BASE) } else { on_event(mut g, mut poll, ev) }
+            }
+            .None
+        } catch { err => .Some(err) }
+        match failed { .Some(value) => break value, .None => continue }
+    }
+}
+
+pub fn listen_tcp(port: u64) -> i32 needs { std.sys.Net } {
+    try {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port.to_u16()), std.sys.ListenOptions {})?
+        let nb: bool = try { std.sys.Net.set_nonblocking(l, true)?; true } catch { std.sys.IoError { .. } => false }
+        let raw = std.os.into_raw(move l)
+        if nb { raw } else { close_fd(raw); -1 }
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+pub fn listen_unix(path: str) -> i32 needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+    try {
+        let l2 = std.sys.Unix.listen_with_mode(path, 512, 384)?
+        let nb: bool = try { std.sys.Net.set_nonblocking(l2, true)?; true } catch { std.sys.IoError { .. } => false }
+        let raw = std.os.into_raw(move l2)
+        if nb { raw } else { close_fd(raw); -1 }
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+pub fn serve(move g: Gate) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let poll: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(q) = poll else { return 1 }
+    let stopped = run(mut g, mut q)
+    std.sys.Stdio.eprintln("bloodfw-gate: stopped: ${std.text.show(stopped)}")
+    1
+}
+
+/// ProxyCommand helper for SSH inside the box: connects through the local door (127.0.0.1:18080)
+/// via HTTP CONNECT and relays stdin/stdout. Prints a plain approval hint when the firewall refuses.
+pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Process, std.os.Libc } {
+    if host.is_empty() || host.contains(" ") || host.contains("\r") || host.contains("\n") {
+        std.sys.Stdio.eprintln("bloodfw: bad host for --connect")
+        return 2
+    }
+    let port = std.num.parse_u64(port_s) ?? 0
+    if port == 0 || port > 65535 {
+        std.sys.Stdio.eprintln("bloodfw: bad port for --connect")
+        return 2
+    }
+    std.sys.Process.ignore_sigpipe()
+    let door_port = std.num.parse_u64(std.sys.Env.var("BLOODFW_DOOR_PORT") ?? "18080") ?? 18080
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), door_port.to_u16())
+    let sfd = try {
+        let f = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        std.os.into_raw(move f)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodfw: Blood Firewall gate is not reachable on 127.0.0.1:$door_port")
+            return 1
+        }
+    }
+    defer close_fd(sfd)
+    let target = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    let req = std.bytes.Bytes.new()
+    req.push_str("CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n")
+    if flush_buf(sfd, mut req).is_none() || req.len() > 0 {
+        std.sys.Stdio.eprintln("bloodfw: Blood Firewall gate closed the connection")
+        return 1
+    }
+    let resp = std.bytes.Bytes.with_capacity(256)
+    let head_end: u64 = 0
+    loop {
+        let v = resp.view_of()
+        let n = v.len()
+        let i: u64 = 0
+        while i + 3 < n && head_end == 0 {
+            if v[i] == 13 && v[i + 1] == 10 && v[i + 2] == 13 && v[i + 3] == 10 { head_end = i + 4 } else { i += 1 }
+        }
+        if head_end > 0 { break }
+        if n >= 4096 {
+            std.sys.Stdio.eprintln("bloodfw: bad reply from Blood Firewall gate")
+            return 1
+        }
+        match read_some(sfd, mut resp) {
+            .Moved(_) => continue,
+            _ => {
+                std.sys.Stdio.eprintln("bloodfw: Blood Firewall gate closed the connection")
+                return 1
+            }
+        }
+    }
+    let rv = resp.view_of()
+    let is_200 = head_end >= 12 && rv[9] == 50 && rv[10] == 48 && rv[11] == 48
+    let is_403 = head_end >= 12 && rv[9] == 52 && rv[10] == 48 && rv[11] == 51
+    if is_403 {
+        let app = std.sys.Env.var("BLOODFW_APP") ?? "APP"
+        let hdr_b = std.bytes.Bytes.with_capacity(head_end)
+        for k in 0..head_end { hdr_b.push_byte(rv[k]) }
+        let hdr_s = hdr_b.to_str() ?? ""
+        if hdr_s.contains("X-BloodFW-Reason: this-computer") {
+            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host for $app because $host is the computer this agent runs on, so SSH into it would give a shell outside the box.")
+        } else if hdr_s.contains("X-BloodFW-Reason: self-check-failed") {
+            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host for $app because it could not check whether $host is the computer this agent runs on.")
+        } else if hdr_s.contains("X-BloodFW-Reason: device-changed") {
+            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host (port $port) for $app because this device's address no longer matches the approved one (device-changed).")
+            std.sys.Stdio.eprintln("Run outside the box to check and update it: bloodfw devices, then bloodfw allow-device $app $host")
+        } else {
+            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host (port $port) for $app.")
+            std.sys.Stdio.eprintln("Run outside the box:")
+            std.sys.Stdio.eprintln("  - For a Tailscale device: bloodfw allow-device $app $host")
+            std.sys.Stdio.eprintln("  - For another server: add 'ssh $app $host' to the rules file (or 'ssh $app $host <ip>' for a home network device)")
+        }
+        return 1
+    }
+    if !is_200 {
+        std.sys.Stdio.eprintln("bloodfw: Blood Firewall could not connect to $host:$port")
+        return 1
+    }
+    resp.consume(head_end)
+    if resp.len() > 0 {
+        let ok = std.sys.Stdio.write_out_or_broken_pipe(resp.view_of()) ?? false
+        if !ok { return 0 }
+        resp.clear()
+    }
+    let sf = std.os.from_raw(sfd)
+    let nb_ok: bool = try { std.sys.Net.set_nonblocking(sf, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move sf)
+    if !nb_ok { return 1 }
+    let poll_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(poll) = poll_opt else { return 1 }
+    let to_up = std.bytes.Bytes.new()
+    let to_out = std.bytes.Bytes.new()
+    let stdin_eof = false
+    let shut_sent = false
+    // `sock_eof`: the far side finished sending. `sock_dead`: nothing more can be sent to it.
+    let sock_eof = false
+    let sock_dead = false
+    let ready = Vec.with_capacity(16)
+    if !watch(mut poll, 0, 1, std.sys.Interest.of(.Readable)) { return 1 }
+    if !watch(mut poll, sfd, 2, std.sys.Interest.of(.Readable)) { return 1 }
+    loop {
+        if sock_eof && (stdin_eof || sock_dead) && to_up.len() == 0 { break }
+        let wait_ok: bool = try { let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(500000000))?; true } catch {
+            std.sys.IoError { kind: .Other(code), .. } if code == std.os.EINTR => true
+            std.sys.IoError { .. } => false
+        }
+        if !wait_ok { break }
+        let done = for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == 1 {
+                if ev.readable && !stdin_eof {
+                    let n = std.sys.Stdio.read_in(mut to_up) ?? 0
+                    if n == 0 { stdin_eof = true }
+                } else if ev.hangup || ev.error {
+                    stdin_eof = true
+                }
+            } else if ev.token.raw == 2 {
+                if ev.readable && !sock_eof {
+                    match read_some(sfd, mut to_out) {
+                        .Moved(_) => {
+                            let ok = std.sys.Stdio.write_out_or_broken_pipe(to_out.view_of()) ?? false
+                            to_out.clear()
+                            if !ok { break true }
+                        }
+                        .Blocked => {}
+                        .Ended => {
+                            sock_eof = true
+                            // Pass the end on: whoever reads our output sees it now.
+                            close_fd(1)
+                        }
+                        .Failed => { break true }
+                    }
+                } else if (ev.hangup || ev.error) && sock_eof {
+                    if gone(sfd) { break true }
+                }
+            }
+        } else { false }
+        if done { break }
+        if to_up.len() > 0 && !sock_dead {
+            if flush_buf(sfd, mut to_up).is_none() { sock_dead = true }
+        }
+        if sock_dead { to_up.clear() }
+        if stdin_eof && to_up.len() == 0 && !shut_sent {
+            shut_write(sfd)
+            shut_sent = true
+        }
+        let si = if !stdin_eof && !sock_dead && to_up.len() < HIGH_WATER { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+        let _ = watch(mut poll, 0, 1, si)
+        let ur = if sock_eof { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+        let ui = if to_up.len() > 0 { ur.with(.Writable) } else { ur }
+        if !watch(mut poll, sfd, 2, ui) { break }
+    }
+    0
+}
+
+/// args: RULES_FILE app=port|app=unix:PATH ...   or   --door PORT SOCKET_PATH   or   --connect HOST PORT
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Process, std.os.Libc } {
+    let a = std.os.args()
+    if a.len() == 3 && a[0] == "--connect" {
+        return connect_helper(a[1], a[2])
+    }
+    if a.len() >= 3 && a[0] == "--door" {
+        let port = std.num.parse_u64(a[1]) ?? 0
+        if port == 0 || port > 65535 { std.sys.Stdio.eprintln("bloodfw-door: bad port"); return 2 }
+        let lf = listen_tcp(port)
+        if lf < 0 { std.sys.Stdio.eprintln("bloodfw-door: cannot listen on $port"); return 1 }
+        let ls: Vec<Listener> = [Listener { fd: lf, app: "door", pass: 0, at: "" }]
+        if std.sys.Fs.exists("/opt/bloodfw/login") ?? false {
+            let git = listen_tcp(18081)
+            if git < 0 { std.sys.Stdio.eprintln("bloodfw-door: Git login port unavailable"); return 1 }
+            ls.push(Listener { fd: git, app: "git-login", pass: 0, at: "" })
+        }
+        let k: u64 = 3
+        while k + 1 < a.len() + 1 && k < a.len() {
+            if a[k] != "--pass" || k + 1 >= a.len() { std.sys.Stdio.eprintln("bloodfw-door: expected --pass PORT"); return 2 }
+            let pp = std.num.parse_u64(a[k + 1]) ?? 0
+            if pp == 0 || pp > 65535 { std.sys.Stdio.eprintln("bloodfw-door: bad pass port"); return 2 }
+            let pf = listen_tcp(pp)
+            if pf < 0 { std.sys.Stdio.eprintln("bloodfw-door: cannot listen on $pp"); return 1 }
+            ls.push(Listener { fd: pf, app: "door", pass: pp.to_u16(), at: "" })
+            k += 2
+        }
+        let g = Gate { policy: fw.Policy.empty(), rules_path: "", applied_text: "", last_seen_bad: "", has_seen_bad: false, last_read_err: false, last_check: 0, listeners: ls, conns: Map.new(), owner: Map.new(), allowed: 0, denied: 0, door: a[2].clone(), alive_path: "", dns: Map.new(), run_dir: "", rules_error: "", books: [], touched: [], lines: std.bytes.Bytes.new(), tags: 0 }
+        return serve(move g)
+    }
+    if a.len() < 2 { std.sys.Stdio.eprintln("usage: bloodfw-gate RULES_FILE app=port|app=unix:PATH ...  |  bloodfw-gate --door PORT SOCKET"); return 2 }
+    let text = try { std.sys.Fs.read_text(a[0])? } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("bloodfw-gate: cannot read rules file ${a[0]} (${std.text.show(kind)})"); return 2 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bloodfw-gate: rules file ${a[0]} is not valid UTF-8"); return 2 }
+    }
+    let policy = try { fw.parse_rules(text)? } catch { e => { std.sys.Stdio.eprintln("bloodfw-gate: ${fw.bad_rule_message(e)}"); return 2 } }
+    let listeners: Vec<Listener> = []
+    for i in 1..a.len() {
+        let parts = a[i].split("=")
+        if parts.len() != 2 { std.sys.Stdio.eprintln("bloodfw-gate: expected app=port"); return 2 }
+        let lf = if parts[1].starts_with("unix:") {
+            let p: view str = parts[1][5..parts[1].len()]
+            listen_unix(p.to_owned())
+        } else {
+            let port = std.num.parse_u64(parts[1]) ?? 0
+            if port == 0 || port > 65535 { -1 } else { listen_tcp(port) }
+        }
+        if lf < 0 { std.sys.Stdio.eprintln("bloodfw-gate: cannot listen on ${parts[1]}"); return 1 }
+        listeners.push(Listener { fd: lf, app: parts[0].clone(), pass: 0, at: parts[1].clone() })
+    }
+    let run_dir = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"}/bloodfw"
+    let g = Gate { policy, rules_path: a[0].clone(), applied_text: text, last_seen_bad: "", has_seen_bad: false, last_read_err: false, last_check: 0, listeners, conns: Map.new(), owner: Map.new(), allowed: 0, denied: 0, door: "", alive_path: "$run_dir/gate.alive", dns: Map.new(), run_dir: run_dir.clone(), rules_error: "", books: [], touched: [], lines: std.bytes.Bytes.new(), tags: 0 }
+    serve(move g)
+}
+
+test "only this computer's own addresses can be bound, mapped or not" {
+    provide { std.sys.Net.Live } {
+        for text in ["127.0.0.1", "127.0.0.9", "::1", "::ffff:127.0.0.1", "0.0.0.0"] {
+            let .Some(ip) = fw.parse_ip(text) else { assert false; return }
+            assert (this_computer(ip) ?? false)
+        }
+        // Documentation addresses, which no computer has.
+        for text in ["192.0.2.77", "::ffff:192.0.2.77", "2001:db8::77"] {
+            let .Some(ip) = fw.parse_ip(text) else { assert false; return }
+            assert (this_computer(ip) ?? true) == false
+        }
+    }
+}
+test "an allow rule never dials this computer on port 22 in Shield or Strict" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live } {
+        for mode in ["shield", "strict"] {
+            let p = fw.parse_rules("no-blocklist\nmode * $mode\nallow claude 127.0.0.1 22\n")?
+            let cache: Map<str, DnsEntry> = Map.new()
+            assert dial(mut cache, p, "claude", "127.0.0.1", 22) is .ThisComputer
+        }
+    }
+}

@@ -1,0 +1,1 @@
+Package { name: "bloodfw", deps: [Dep { name: "fw" }], ffi: Ffi {} }

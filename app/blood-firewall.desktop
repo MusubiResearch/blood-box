@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Blood Firewall
+GenericName=AI App Firewall
+Comment=AI apps keep their internet. Trackers stay home.
+Exec=bloodfw-gui
+Icon=blood-firewall
+Terminal=false
+Categories=System;Security;
+Keywords=firewall;privacy;telemetry;claude;codex;ai;blood;
+StartupWMClass=bloodfw-gui

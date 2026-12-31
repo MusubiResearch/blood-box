@@ -1,0 +1,379 @@
+/// bloodfw-mcp: a read-only MCP server (stdio, JSON-RPC 2.0, one message per line) so AI agents can see
+/// what Blood Firewall is doing. It has no tool that changes rules or modes: an agent must never loosen its own box.
+namespace fwmcp
+
+pub const NAME: str = "blood-firewall"
+pub const VERSION: str = "0.8.0"
+
+/// `mine`: the host `check_host` asks about is known to be an address of this computer. `apps` and `error`
+/// are what the gate published; `only` is the one app a box may ask about, and `shown` its rules as written.
+pub struct Inputs {
+    pub rules: str, pub log: str, pub gate_up: bool, pub mine: bool = false,
+    pub apps: Vec<fw.AppState> = [], pub error: str = "", pub only: str = "", pub shown: str = "",
+    /// A gate runs but publishes nothing, and the default mode it enforces.
+    pub alive: bool = false, pub enforced: str = "",
+}
+
+pub fn q(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+pub fn mode_word(m: fw.Mode) -> str { match m { .Shield => "shield", .Strict => "strict", .Offline => "offline", .Off => "off" } }
+
+/// Value of "key":"value" in one gate log line. Pure.
+pub fn field(line: str, key: str) -> str {
+    let tag = "\"$key\":\""
+    let n = line.len()
+    let at = line.find(tag) ?? n + 1
+    if at > n { return "" }
+    let start = at + tag.len()
+    let rest: view str = line[start..n]
+    let end = rest.find("\"") ?? n + 1
+    if end > rest.len() { return "" }
+    let v: view str = rest[0..end]
+    v.to_owned()
+}
+
+pub fn tools_json() -> str {
+    let t = ""
+    t.push("{\"tools\":[")
+    t.push("{\"name\":\"firewall_status\",\"description\":\"Blood Firewall overview: is the gate running, each app's mode (shield = internet works, telemetry blocked; strict = only allowed hosts; offline = nothing; off = no filtering), and allowed/blocked counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    t.push("{\"name\":\"recent_connections\",\"description\":\"Newest connections the gate saw, newest first: app, host, port, allowed or blocked, and why.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"Only this app (for example claude or codex).\"},\"limit\":{\"type\":\"integer\",\"description\":\"How many, 1 to 200. Default 20.\"}}}},")
+    t.push("{\"name\":\"blocked_hosts\",\"description\":\"Every host the firewall blocked, with counts, per app.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\"}}}},")
+    t.push("{\"name\":\"check_host\",\"description\":\"Would the firewall let this app reach this host? Read-only dry run of the rules.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"}},\"required\":[\"app\",\"host\"]}},")
+    t.push("{\"name\":\"rules\",\"description\":\"The current rules file, as text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+    t.push("]}")
+    t
+}
+
+pub fn status_text(i: Inputs) -> str {
+    let file_error = if !i.only.is_empty() { "" } else if i.rules.is_empty() { fw.RULES_MISSING } else { fw.rules_error(i.rules) }
+    let p = fw.parse_rules(i.rules) ?? fw.Policy.empty()
+    let out = "Blood Firewall: gate ${if i.gate_up { "running" } else if i.alive { fw.GATE_SILENT } else { "NOT running (boxed apps cannot reach the internet)" }}\n"
+    let problem = fw.rules_problem(file_error, i.gate_up || i.alive, i.error)
+    out.push(if problem.is_empty() { "rules: OK\n" } else { "rules: $problem\n" })
+    let seen = fw.Seeing { running: i.gate_up, file_ok: file_error.is_empty() }
+    if i.only.is_empty() { out.push("default mode: ${fw.default_word(i.enforced, seen, p)}\n") }
+    // Apps only the log knows are listed too.
+    let published: Vec<fw.AppState> = []
+    for a in i.apps { published.push(fw.AppState { app: a.app.clone(), mode: a.mode, open: a.open, allowed: a.allowed, blocked: a.blocked }) }
+    for line in i.log.lines() {
+        let a = field(line, "app")
+        if !a.is_empty() && !(for x in published { if x.app == a { break true } } else { false }) {
+            published.push(fw.AppState { app: a.clone(), mode: fw.mode_for(p, a), open: 0, allowed: 0, blocked: 0 })
+        }
+    }
+    for r in fw.status_rows(published.view_of(), seen, p) {
+        if !i.only.is_empty() && r.app != i.only { continue }
+        let ok = r.allowed
+        let no = r.blocked
+        // Without a published count, count the log.
+        if i.apps.len() == 0 {
+            let tag = "\"app\":\"${r.app}\""
+            for line in i.log.lines() { if line.contains(tag) { if line.contains("\"verdict\":\"deny\"") { no += 1 } else { ok += 1 } } }
+        }
+        out.push("${r.app}: mode ${fw.row_word(r, published.view_of(), seen)}, $ok allowed, $no blocked\n")
+    }
+    out
+}
+
+pub fn recent_text(i: Inputs, app: str, limit: u64) -> str {
+    let all: Vec<str> = []
+    for line in i.log.lines() { if line.starts_with("{\"app\"") && (app.is_empty() || field(line, "app") == app) { all.push(line.clone()) } }
+    let out = ""
+    let k = all.len()
+    let shown: u64 = 0
+    while k > 0 && shown < limit {
+        k -= 1
+        let l = all[k]
+        let v = if field(l, "verdict") == "deny" { "BLOCKED" } else { "allowed" }
+        out.push("$v ${field(l, "app")} ${field(l, "host")} (${field(l, "reason")})\n")
+        shown += 1
+    }
+    if out.is_empty() { "No connections logged yet.\n" } else { out }
+}
+
+pub fn blocked_text(i: Inputs, app: str) -> str {
+    let keys: Vec<str> = []
+    let counts: Vec<u64> = []
+    for line in i.log.lines() {
+        if !line.contains("\"verdict\":\"deny\"") { continue }
+        let a = field(line, "app")
+        if !app.is_empty() && a != app { continue }
+        let key = "$a ${field(line, "host")}"
+        let found = false
+        for j in 0..keys.len() { if keys[j] == key { counts[j] = counts[j] + 1; found = true } }
+        if !found { keys.push(key); counts.push(1) }
+    }
+    if keys.len() == 0 { return "Nothing blocked yet.\n" }
+    let out = ""
+    for j in 0..keys.len() { out.push("${keys[j]}: ${counts[j]}\n") }
+    out
+}
+
+pub fn check_text(i: Inputs, app: str, host: str, port: u64) -> str {
+    let p = try { fw.parse_rules(i.rules)? } catch { e => return "Cannot check: ${fw.bad_rule_message(e)}\n" }
+    let v = fw.decide_port(p, app, host, port.to_u16())
+    let word = if v == .Allow { "ALLOWED" } else { "BLOCKED" }
+    let mode = fw.mode_for(p, app)
+    let note = "Note: the final decision also depends on the IP address the name resolves to."
+    // As the gate does: no SSH into the computer the agent runs on, except by `local APP 22`.
+    if port == 22 && (mode == .Shield || mode == .Strict) {
+        if fw.local_ok(p, app, host, 22) && v == .Allow {
+            note = "Warning: a 'local' rule opens this computer, so this is a shell outside the box."
+        } else if i.mine || fw.is_own_literal(host) {
+            word = "BLOCKED"
+            note = "$host is this computer, and SSH into it would give a shell outside the box."
+        } else if v == .Allow {
+            note = "check_host cannot tell whether $host is this computer; if it is, the firewall refuses it when it connects."
+        }
+    }
+    "$app -> $host:$port would be $word (mode ${mode_word(mode)}). $note\n"
+}
+
+pub fn text_result(id: str, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}]}}"
+}
+
+pub fn error_reply(id: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${q(msg)}}}"
+}
+
+pub fn str_arg(args: std.json.Value, key: str) -> str {
+    let v = args.get(key) ?? std.json.Value.Null
+    v.as_str() ?? ""
+}
+
+/// One request line in, at most one reply line out. Pure.
+pub fn handle(line: str, i: Inputs) -> Option<str> {
+    let raw = std.bytes.of_str(line)
+    let msg = try { std.json.decode_value_bytes(raw.view_of(), 32)? } catch { std.json.Bad { .. } => { return .Some(error_reply("null", -32700, "parse error")) } }
+    let method = (msg.get("method") ?? std.json.Value.Null).as_str() ?? ""
+    let idv = msg.get("id") ?? std.json.Value.Null
+    let has_id = match idv { .Null => false, _ => true }
+    if !has_id { return .None }
+    let id = match idv.as_i64() { .Some(n) => "$n", .None => match idv.as_str() { .Some(s) => q(s), .None => "null" } }
+    if method == "initialize" {
+        let params = msg.get("params") ?? std.json.Value.Null
+        let pv = (params.get("protocolVersion") ?? std.json.Value.Null).as_str() ?? "2025-06-18"
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":${q(pv)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$NAME\",\"version\":\"$VERSION\"},\"instructions\":\"Read-only view of Blood Firewall. You can see what is allowed and blocked; you cannot change rules or modes. Ask the user to change them with bloodfw or the Blood Firewall window.\"}}")
+    }
+    if method == "ping" { return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}") }
+    if method == "tools/list" { return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${tools_json()}}") }
+    if method == "tools/call" {
+        let params = msg.get("params") ?? std.json.Value.Null
+        let name = (params.get("name") ?? std.json.Value.Null).as_str() ?? ""
+        let args = params.get("arguments") ?? std.json.Value.Null
+        if name == "firewall_status" { return .Some(text_result(id, status_text(i))) }
+        if name == "recent_connections" {
+            let lim = (args.get("limit") ?? std.json.Value.Null).as_u64() ?? 20
+            let l2 = if lim == 0 { 20 } else if lim > 200 { 200 } else { lim }
+            return .Some(text_result(id, recent_text(i, str_arg(args, "app"), l2)))
+        }
+        if name == "blocked_hosts" { return .Some(text_result(id, blocked_text(i, str_arg(args, "app")))) }
+        if name == "check_host" {
+            let app = str_arg(args, "app")
+            let host = str_arg(args, "host")
+            if app.is_empty() || host.is_empty() { return .Some(error_reply(id, -32602, "app and host are required")) }
+            if !i.only.is_empty() && app != i.only { return .Some(text_result(id, "This box can only check ${i.only}.\n")) }
+            let port = (args.get("port") ?? std.json.Value.Null).as_u64() ?? 443
+            return .Some(text_result(id, check_text(i, app, host, if port == 0 || port > 65535 { 443 } else { port })))
+        }
+        if name == "rules" { return .Some(text_result(id, if i.only.is_empty() { i.rules } else { i.shown })) }
+        return .Some(error_reply(id, -32602, "unknown tool: $name"))
+    }
+    .Some(error_reply(id, -32601, "method not found: $method"))
+}
+
+/// The host a `check_host` request on port 22 asks about, or "".
+pub fn asked_ssh_host(line: str) -> str {
+    let raw = std.bytes.of_str(line)
+    let msg = try { std.json.decode_value_bytes(raw.view_of(), 32)? } catch { std.json.Bad { .. } => { return "" } }
+    let params = msg.get("params") ?? std.json.Value.Null
+    if ((params.get("name") ?? std.json.Value.Null).as_str() ?? "") != "check_host" { return "" }
+    let args = params.get("arguments") ?? std.json.Value.Null
+    if ((args.get("port") ?? std.json.Value.Null).as_u64() ?? 443) != 22 { return "" }
+    str_arg(args, "host")
+}
+
+/// True when the kernel lets a socket bind to `host`, an address: only this computer's own can be. Nothing is
+/// sent, and a name is never looked up. Inside the box this sees only the box's loopback, so "no" means unknown.
+pub fn is_my_address(host: str) -> bool needs { std.sys.Net } {
+    let .Some(ip) = fw.parse_ip(fw.normalize_host(host) ?? "") else { return false }
+    let plain = match ip {
+        .V6(v6) => if fw.ipv4_mapped_v6(v6.octets()) is .Some(o) { std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(o)) } else { ip }
+        .V4(_) => ip
+    }
+    try {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.from_ip(plain, 0))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn read_state(path: str) -> Option<fw.State> needs { std.sys.Fs } {
+    try { fw.parse_state(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// A view's connections as log lines, so one code path answers about them.
+fn view_log(app: str, recent: Vec<fw.Seen>) -> str {
+    let out = ""
+    for c in recent { out.push("{\"app\":\"$app\",\"host\":${q(c.host)},\"port\":${c.port},\"verdict\":${q(c.verdict)},\"reason\":${q(c.reason)},\"ts\":${c.ts}}\n") }
+    out
+}
+
+pub fn load() -> Inputs needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let now = (std.time.wall_ns() / 1000000000).to_u64()
+    let alive = fw.alive_now(std.sys.Fs.read_text("$rt/bloodfw/gate.alive") ?? "", now)
+    // In a box, BLOODFW_APP is set and only that app's view is read: no rules file, no log.
+    let only = std.sys.Env.var("BLOODFW_APP") ?? ""
+    if fw.is_app_name(only) {
+        let inputs = Inputs { rules: "", log: "", gate_up: false, only: only.clone(), alive }
+        if read_state("$rt/bloodfw/view/$only/state.json") is .Some(s) {
+            inputs.gate_up = now <= s.time + fw.STATE_STALE
+            inputs.error = s.error.clone()
+            inputs.enforced = s.default_mode.clone()
+            inputs.rules = fw.view_rules(s.rules_lines)
+            for l in s.rules_lines { inputs.shown.push(l); inputs.shown.push("\n") }
+            for a in s.apps { inputs.apps.push(fw.AppState { app: a.app.clone(), mode: a.mode, open: a.open, allowed: a.allowed, blocked: a.blocked }) }
+            inputs.log = view_log(only, s.recent)
+        }
+        return inputs
+    }
+    let rp = std.sys.Env.var("BLOODFW_RULES") ?? "$home/.config/bloodfw/rules"
+    let lp = std.sys.Env.var("BLOODFW_LOG") ?? "$home/.local/state/bloodfw/gate.jsonl"
+    let rules = std.sys.Fs.read_text(rp) ?? ""
+    let full = std.sys.Fs.read_text(lp) ?? ""
+    // keep the newest ~2000 lines so big logs stay fast
+    let lines: Vec<str> = []
+    for l in full.lines() { lines.push(l.clone()) }
+    let from = if lines.len() > 2000 { lines.len() - 2000 } else { 0 }
+    let log = ""
+    for k in from..lines.len() { log.push(lines[k]); log.push("\n") }
+    let inputs = Inputs { rules, log, gate_up: false, alive }
+    if read_state("$rt/bloodfw/state.json") is .Some(s) {
+        inputs.gate_up = now <= s.time + fw.STATE_STALE
+        inputs.error = s.error.clone()
+        inputs.enforced = s.default_mode.clone()
+        for a in s.apps { inputs.apps.push(fw.AppState { app: a.app.clone(), mode: a.mode, open: a.open, allowed: a.allowed, blocked: a.blocked }) }
+    }
+    inputs
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) ?? 0
+        if n == 0 { break }
+        loop {
+            let v = buf.view_of()
+            let nl = std.bytes.find_byte_opt(v, 10)
+            let .Some(at) = nl else { break }
+            let line_b = std.bytes.Bytes.new()
+            for k in 0..at { line_b.push_byte(v[k]) }
+            buf.consume(at + 1)
+            let line = line_b.to_str() ?? ""
+            if line.trim().is_empty() { continue }
+            let inputs = load()
+            inputs.mine = is_my_address(asked_ssh_host(line))
+            match handle(line, inputs) {
+                .Some(reply) => std.sys.Stdio.write_out(std.bytes.of_str("$reply\n").view_of()) ?? (),
+                .None => {},
+            }
+        }
+    }
+    0
+}
+
+priv fn sample() -> Inputs {
+    Inputs {
+        rules: "mode * shield\nmode codex strict\nallow codex api.openai.com\ndeny * *.datadoghq.com\nlocal claude 3773\n",
+        log: "{\"app\":\"codex\",\"host\":\"ab.chatgpt.com\",\"port\":443,\"verdict\":\"deny\",\"reason\":\"rules-shield\"}\n{\"app\":\"claude\",\"host\":\"api.anthropic.com\",\"port\":443,\"verdict\":\"allow\",\"reason\":\"client-closed\"}\n",
+        gate_up: true,
+    }
+}
+
+test "initialize echoes the protocol version and lists tools" {
+    let r = handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}", sample()) ?? ""
+    assert r.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert r.contains("\"id\":1")
+    let t = handle("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}", sample()) ?? ""
+    assert t.contains("\"id\":\"a\"")
+    assert t.contains("check_host")
+}
+test "notifications get no reply" {
+    assert handle("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", sample()) is .None
+}
+test "tools report what the gate did" {
+    let s = handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"firewall_status\",\"arguments\":{}}}", sample()) ?? ""
+    assert s.contains("codex: mode strict, 0 allowed, 1 blocked")
+    let b = handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"blocked_hosts\",\"arguments\":{}}}", sample()) ?? ""
+    assert b.contains("codex ab.chatgpt.com: 1")
+    let c = handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"codex\",\"host\":\"docs.python.org\"}}}", sample()) ?? ""
+    assert c.contains("would be BLOCKED")
+    let d = handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"claude\",\"host\":\"127.0.0.1\",\"port\":3773}}}", sample()) ?? ""
+    assert d.contains("would be ALLOWED")
+}
+test "there is no tool that changes anything" {
+    let t = tools_json()
+    assert !t.contains("set_mode")
+    assert !t.contains("write")
+    let r = handle("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"set_mode\",\"arguments\":{}}}", sample()) ?? ""
+    assert r.contains("unknown tool")
+}
+test "junk input never crashes" {
+    assert (handle("{not json", sample()) ?? "").contains("-32700")
+    let _ = handle("[]", sample())
+}
+test "check_host reflects ssh rules on port 22" {
+    let inp = Inputs {
+        rules: "mode * strict\ndeny * *.datadoghq.com\nssh claude devbox.tail.ts.net 100.64.0.9\n",
+        log: "",
+        gate_up: true,
+    }
+    let ok = handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"claude\",\"host\":\"devbox.tail.ts.net\",\"port\":22}}}", inp) ?? ""
+    assert ok.contains("would be ALLOWED")
+    let no = handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"codex\",\"host\":\"devbox.tail.ts.net\",\"port\":22}}}", inp) ?? ""
+    assert no.contains("would be BLOCKED")
+}
+test "check_host reflects a device line" {
+    let inp = Inputs { rules: "mode * strict\nno-blocklist\ndevice claude devbox.tail.ts.net 100.64.0.9\n", log: "", gate_up: true }
+    for h in ["devbox.tail.ts.net", "devbox", "100.64.0.9"] {
+        let r = handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"claude\",\"host\":\"$h\",\"port\":22}}}", inp) ?? ""
+        assert r.contains("would be ALLOWED")
+    }
+}
+priv fn ask_ssh(i: Inputs, app: str, host: str) -> str {
+    handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"$app\",\"host\":\"$host\",\"port\":22}}}", i) ?? ""
+}
+test "check_host never says SSH into this computer is allowed" {
+    let rules = "mode * shield\nno-blocklist\nallow claude 127.0.0.1 22\nallow claude 100.64.0.9 22\nlocal codex 22\n"
+    let away = Inputs { rules: rules.clone(), log: "", gate_up: true }
+    let here = Inputs { rules: rules.clone(), log: "", gate_up: true, mine: true }
+    let own = ask_ssh(away, "claude", "127.0.0.1")
+    assert own.contains("would be BLOCKED") && own.contains("this computer")
+    assert ask_ssh(here, "claude", "100.64.0.9").contains("would be BLOCKED")
+    let other = ask_ssh(away, "claude", "100.64.0.9")
+    assert other.contains("would be ALLOWED") && other.contains("cannot tell")
+    let local = ask_ssh(away, "codex", "127.0.0.1")
+    assert local.contains("would be ALLOWED") && local.contains("outside the box")
+}
+test "only an SSH question names a host to look at" {
+    assert asked_ssh_host("{\"params\":{\"name\":\"check_host\",\"arguments\":{\"host\":\"100.64.0.1\",\"port\":22}}}") == "100.64.0.1"
+    assert asked_ssh_host("{\"params\":{\"name\":\"check_host\",\"arguments\":{\"host\":\"100.64.0.1\"}}}") == ""
+}
+test "a box only answers about its own app" {
+    let inp = Inputs { rules: "no-blocklist\nmode claude strict\n", log: "", gate_up: true, only: "claude", shown: "mode claude strict\n" }
+    let s = handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"firewall_status\"}}", inp) ?? ""
+    assert s.contains("claude: mode strict") && !s.contains("codex")
+    let c = handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"check_host\",\"arguments\":{\"app\":\"codex\",\"host\":\"a.com\"}}}", inp) ?? ""
+    assert c.contains("only check claude") && !c.contains("ALLOWED")
+    let r = handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"rules\"}}", inp) ?? ""
+    assert !r.contains("no-blocklist")
+}
