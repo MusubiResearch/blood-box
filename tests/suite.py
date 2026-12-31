@@ -1295,6 +1295,7 @@ def test_box_ssh_scp_git_and_host_keys(T):
     r_no = e.cli("run", "claude", "/usr/bin/ssh", *ssh_opts, "otherbox.tail-test.ts.net", "echo", "NO")
     dt = time.time() - t0
     assert r_no.returncode != 0 and dt < 5.0, (r_no.returncode, dt, r_no.stderr)
+    assert "Blood Firewall > Tailscale" in r_no.stderr and "access for claude" in r_no.stderr, r_no.stderr
     assert "Blood Firewall" in r_no.stderr and "bloodfw allow-device claude otherbox.tail-test.ts.net" in r_no.stderr, r_no.stderr
 
 

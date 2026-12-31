@@ -205,7 +205,10 @@ pub fn after_save(s: Gui, d: fw.Device, picks: Vec<Pick>) -> (str, bool) {
         out = "Removed the old rule."
         took = []
     }
-    if gave.len() > 0 { out.push(" ${names_text(gave)} may get into $label.") }
+    if gave.len() > 0 {
+        if d.online { out.push(" ${names_text(gave)} may get into $label.") }
+        else { out.push(" ${names_text(gave)} approved for $label. It was offline at last check. Bring it online and refresh.") }
+    }
     if took.len() > 0 { out.push(" ${names_text(took)} may no longer get into $label. A connection that is already open stays open.") }
     out.push(still)
     out.push(shut)
@@ -277,7 +280,7 @@ pub fn answered(mut g: Gui, move a: Answer) {
 pub fn ask_problem(a: Ask) -> (str, str) {
     match a {
         .NotInstalled => ("Tailscale is not installed", "Next: install Tailscale, or make sure the tailscale command can be found. Then press Refresh."),
-        .NotRunning => ("Tailscale is not running", "Next: start Tailscale and sign in. Then press Refresh."),
+        .NotRunning => ("Tailscale status unavailable", "Next: check Tailscale on the desktop, sign in if needed, then press Refresh."),
         .TooSlow => ("Tailscale did not answer in time", "Next: wait a moment, then press Refresh."),
         .BadOutput => ("Tailscale gave an answer that cannot be read", "Next: press Refresh. If it keeps happening, update Tailscale."),
         _ => ("", ""),
@@ -332,17 +335,17 @@ fn dev_row(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, ix: u64, from: u64, end:
 }
 
 fn boxed_notice(mut v: ui.View<Msg>, p: Pal) {
-    notice(mut v, p, "boxed", .Warn, "Devices are chosen outside the box", "This window was started inside the Blood Firewall box, where an agent could press the buttons. Next: open Blood Firewall from your own desktop to choose devices.")
+    notice(mut v, p, "boxed", .Warn, "Devices are chosen outside the box", "The box cannot check the desktop Tailscale service. Open Blood Firewall on your desktop and select Tailscale.")
 }
 
 fn devices_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
     v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        title(mut v, p, "t", "Devices")
+        title(mut v, p, "t", "Tailscale")
         v.spacer("sp", .Fill, .Hug)
         if !s.boxed { if s.ask is .Asking { button(mut v, p, "wait", "Asking Tailscale…", .Dead, Msg.Refresh) } else { button(mut v, p, "refresh", "Refresh", .Plain, Msg.Refresh) } }
     }
     if s.boxed { boxed_notice(mut v, p); return }
-    sub(mut v, p, "about", "Your Tailscale devices, and the agents that may get into them over SSH. Open one to choose.")
+    sub(mut v, p, "about", "Select a device to grant or revoke SSH access for each agent.")
     let (head, next) = ask_problem(s.ask)
     if !head.is_empty() { notice(mut v, p, "ask", .Warn, head, next) }
     if !(s.rules is .Good) { notice(mut v, p, "bad", .Warn, "Access cannot be shown or changed", rules_problem(s.rules, s.rules_path)) }
@@ -424,8 +427,8 @@ fn save_label(picks: Vec<Pick>) -> str {
 fn device_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
     let at = dev_of(s, s.dev)
     v.row("bar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        button(mut v, p, "back", "‹ Devices", .Plain, Msg.Back)
-        host_text(mut v, "n", Named { pre: "", host: if at is .Some(i) { s.devs[i].d.display_name.clone() } else { "Device" }, post: "" }, 22.0, BOLD, p.text, f.room - 115.0)
+        button(mut v, p, "back", "‹ Tailscale", .Plain, Msg.Back)
+        host_text(mut v, "n", Named { pre: "", host: if at is .Some(i) { s.devs[i].d.display_name.clone() } else { "Device" }, post: "" }, 22.0, BOLD, p.text, f.room - 135.0)
     }
     if s.boxed { boxed_notice(mut v, p); return }
     let .Some(ix) = at else { notice(mut v, p, "gone", .Warn, "This device is no longer listed", "Tailscale does not list it and no rule names it."); return }
@@ -441,7 +444,7 @@ fn device_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
         notice(mut v, p, "moved", .Warn, "Address changed", "${names_text(gone)}: approved at ${std.text.join(olds, ", ")}. Tailscale now says $ip. Approve it only if you know why it changed. $SSH_WARNING")
         button(mut v, p, "approve", "Approve $ip", .Primary, Msg.ApproveMoved)
     }
-    say(mut v, "q", "Which agents may get in?", 15.0, BOLD, p.text)
+    say(mut v, "q", "Which agents may connect over SSH?", 15.0, BOLD, p.text)
     group(mut v, p, "agents") { mut v => for i in 0..known().len() { agent_row(s, mut v, p, f, dev, i) } }
     let giving = false
     for k in picks { if k.on { giving = true } }
@@ -454,6 +457,7 @@ fn device_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
         return
     }
     if !(s.rules is .Good) { return }
+    if dev.listed && !dev.d.online { sub(mut v, p, "offline", "Offline. Start Tailscale on the device, then return to the list and refresh.") }
     if !dev.listed { sub(mut v, p, "old", if s.tail_ok { "Tailscale no longer lists this device. You can take access away, but not give it." } else { "Tailscale has not confirmed this device. You can take access away, but not give it." }) }
     let shown: u64 = 0
     for app in known() {

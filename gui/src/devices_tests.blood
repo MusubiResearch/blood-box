@@ -49,7 +49,7 @@ test "devices: every reason Tailscale gives no list has its own words and a next
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let g = dev_gui("${RULES}device claude $DEVBOX 100.64.0.9\n")?
         let kinds: Vec<Ask> = [.NotInstalled, .NotRunning, .TooSlow, .BadOutput]
-        let heads: Vec<str> = ["Tailscale is not installed", "Tailscale is not running", "Tailscale did not answer in time", "Tailscale gave an answer that cannot be read"]
+        let heads: Vec<str> = ["Tailscale is not installed", "Tailscale status unavailable", "Tailscale did not answer in time", "Tailscale gave an answer that cannot be read"]
         for i in 0..4 {
             answered(mut g, no_list(kinds[i]))
             let t = view(g, 480.0, 560.0)
@@ -243,7 +243,7 @@ test "devices: a saved device Tailscale no longer lists can be removed but not g
         on_msg(mut g, .Tick1 { ix: CLAUDE })
         on_msg(mut g, .SavePicks)
         assert text_of("/r") == "${RULES}device codex 100.64.0.78\n" && !g.note_bad
-        // Also while Tailscale is not running.
+        // Also while Tailscale status unavailable.
         answered(mut g, no_list(.NotRunning))
         open_dev(mut g, "100.64.0.78")
         on_msg(mut g, .Tick1 { ix: CODEX })
@@ -337,7 +337,7 @@ fn devices_by_keys(w: f32, h: f32) needs { std.sys.Fs, std.sys.Clock } fails { s
     let m = sim(w, h)
     frame(mut m, g)
     let tabs = if fit(w, h).low_tabs { ui.key("root").child("head").child("tabs") } else { ui.key("root").child("head").child("top").child("tabs") }
-    for _ in 0..8 { if m.scene.focused() != tabs.child("Devices") { press(mut m, mut g, .Tab) } }
+    for _ in 0..8 { if m.scene.focused() != tabs.child("Tailscale") { press(mut m, mut g, .Tab) } }
     press(mut m, mut g, .Enter)
     assert g.page == PAGE_DEVICES && g.ask == .Asking
     answered(mut g, read_answer(TAIL))
@@ -423,7 +423,7 @@ test "devices: this computer is shown as such, says why, and takes no ticks" {
             for size in sizes {
             let t = view(g, size.0, size.1)
             assert t.contains("This computer") && t.contains("cannot be chosen") && t.contains("shell outside the box")
-            assert !t.contains("Which agents may get in?") && !t.contains("No access") && !t.contains("old rule")
+            assert !t.contains("Which agents may connect over SSH?") && !t.contains("No access") && !t.contains("old rule")
         }
         on_msg(mut g, .Tick1 { ix: CLAUDE })
         assert g.picks.len() == 0
@@ -469,5 +469,30 @@ test "window: a refused connection to this computer is explained" {
         let g = dev_gui(RULES)?
         let w = explain(g, Line { app: "claude", host: "100.64.0.1", port: 22, deny: true, why: "this-computer", ts: 0, count: 1, key: "" })
         assert w.title == "This computer" && w.detail.contains("shell outside the box")
+    }
+}
+
+test "Tailscale tab isolates grants across agents and devices and explains offline peers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let initial = "${RULES}device claude $DEVBOX 100.64.0.9\ndevice codex nas.tail-example.ts.net 100.64.0.10\n"
+        let g = dev_gui(initial)?
+        let m = sim(940.0, 720.0)
+        frame(mut m, g)
+        assert click(mut m, mut g, tab_id("Tailscale"))
+        answered(mut g, read_answer(TAIL))
+        frame(mut m, g)
+        assert click(mut m, mut g, devs_id(DEVBOX))
+        assert click(mut m, mut g, agent_id(CODEX))
+        assert click(mut m, mut g, content_id().child("act").child("save"))
+        assert text_of("/r") == "${initial}device codex $DEVBOX 100.64.0.9\n"
+        open_dev(mut g, DEVBOX)
+        on_msg(mut g, .Tick1 { ix: CODEX })
+        on_msg(mut g, .SavePicks)
+        assert text_of("/r") == initial
+        open_dev(mut g, "nas.tail-example.ts.net")
+        assert view(g, 940.0, 720.0).contains("Start Tailscale on the device")
+        on_msg(mut g, .Tick1 { ix: CLAUDE })
+        on_msg(mut g, .SavePicks)
+        assert g.note.contains("offline at last check")
     }
 }

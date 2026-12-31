@@ -1,0 +1,175 @@
+namespace fwgui
+
+pub struct Repository { pub name: str, pub visibility: str }
+
+/// gh owns the desktop credentials. Only the name and visibility reach the window.
+fn repo_command() -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command("/usr/bin/gh")
+    // Match the credential source used by app/bloodfw-login, including its clean environment.
+    let env: Vec<str> = ["PATH=/usr/bin", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_NO_EXTENSION_UPDATE_NOTIFIER=1"]
+    for key in ["HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    c.env = .Some(move env)
+    c.args = ["api", "--hostname", "github.com", "--paginate", "user/repos?per_page=100&sort=full_name&direction=asc", "--jq", ".[] | [.full_name, .visibility] | @tsv"]
+    c
+}
+
+fn request_repos(mut s: Gui) {
+    if s.boxed || s.discovery == .Asking { return }
+    s.pending_repo = ""
+    s.repos = []
+    s.from = 0
+    s.note = ""
+    s.discovery = .Asking
+}
+
+fn receive_repos(mut s: Gui, status: Ask, text: str) {
+    s.repos = []
+    s.discovery = status
+    if s.boxed || status != .Ready { return }
+    let rows: Vec<Repository> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() != 2 { s.discovery = .BadOutput; return }
+        let name = fw.login_lower(parts[0])
+        let vis = parts[1]
+        if !fw.valid_repo(name, false) || !(vis == "public" || vis == "private" || vis == "internal") {
+            s.discovery = .BadOutput
+            return
+        }
+        rows.push(Repository { name, visibility: vis.clone() })
+    }
+    rows.sort_by({ a, b => if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal } })
+    s.repos = rows
+}
+
+fn serve_repos(mut s: Gui, mut probe: Option<Probe>) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match std.mem.replace(mut probe, .None) {
+        .None => {
+            if s.boxed || s.discovery != .Asking { return }
+            match start_ask(repo_command(), 30000000000) {
+                .Ok(p) => keep(mut probe, move p)
+                .Err(why) => receive_repos(mut s, why, "")
+            }
+        }
+        .Some(p) => {
+            match poll_output(mut p) {
+                .None => keep(mut probe, move p)
+                .Some((status, text)) => { end_ask(move p); receive_repos(mut s, status, text) }
+            }
+        }
+    }
+}
+
+fn matches_for(s: Gui) -> Vec<u64> {
+    let q = fw.login_lower(s.search.trim())
+    let hits: Vec<u64> = []
+    for i in 0..s.repos.len() {
+        if q.is_empty() || s.repos[i].name.contains(q) { hits.push(i) }
+    }
+    hits
+}
+
+fn inherited(p: fw.Policy, app: str, name: str) -> bool {
+    let scopes = fw.login_scopes(p, app)
+    scopes.contains("") || scopes.contains("repo:${name.split("/")[0]}/*")
+}
+
+fn select_repo(mut s: Gui, name: str, ix: u64, remove: bool) {
+    if s.boxed || s.manual || s.page != PAGE_LOGINS || ix >= known().len() || !fw.valid_repo(name, false) { return }
+    let app = known()[ix].clone()
+    if inherited(s.policy, app, name) || fw.login_scopes(s.policy, app).contains("repo:$name") != remove { return }
+    for row in s.repos {
+        if row.name == name {
+            s.pending_repo = name.clone()
+            s.removing = remove
+            s.login_ix = ix
+            s.note = ""
+            return
+        }
+    }
+}
+
+fn confirm_repo(mut s: Gui) needs { std.sys.Fs, std.sys.Clock } {
+    let name = s.pending_repo.clone()
+    if s.manual || !fw.valid_repo(name, false) { return }
+    s.pending_repo = ""
+    let ix = s.login_ix
+    let allow = !s.removing
+    let page = s.from
+    save_login(mut s, ix, "repo:$name", allow)
+    s.from = page
+}
+
+fn repository_list(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
+    if !s.pending_repo.is_empty() {
+        let agent = display_name(known()[s.login_ix])
+        title(mut v, p, "repo", s.pending_repo)
+        sub(mut v, p, "risk", if s.removing { "Remove the GitHub grant for $agent?" } else { "Allow $agent to use your GitHub login here? This includes pushes." })
+        v.row("confirm", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, p, "save", if s.removing { "Remove access" } else { "Allow repository" }, if s.removing { .Danger } else { .Primary }, Msg.ConfirmRepo)
+            button(mut v, p, "cancel", "Cancel", .Plain, Msg.CancelRepo)
+        }
+        return
+    }
+    if s.discovery != .Ready || s.repos.len() == 0 {
+        let message = match s.discovery {
+            .Asking => "Loading repositories from GitHub…"
+            .NotInstalled => "Install GitHub CLI and sign in on the desktop, then refresh."
+            .TooSlow => "GitHub timed out. Check your connection and refresh."
+            .BadOutput => "Could not read the repository list. Update GitHub CLI and refresh."
+            .Ready => "No repositories found. Check your GitHub account and refresh."
+            _ => "Check your connection and desktop GitHub login with gh auth status, then refresh."
+        }
+        sub(mut v, p, "status", message)
+        button(mut v, p, "fallback", "Enter repository manually", .Plain, Msg.Manual)
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(p.raised), color: .Some(p.text), border: .Some(p.control), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), ..ui.Style.plain() })
+    v.field("search", "Search by owner or repository", s.search, ui.FieldSpec { style: st }, |move query| .SearchRepos { query: move query })
+    let hits = matches_for(s)
+    if hits.len() == 0 { sub(mut v, p, "none", "No matches. Try another name or use By agent for manual entry."); return }
+    let width: f32 = if f.narrow { 52.0 } else { 70.0 }
+    let apps = known()
+    v.row("columns", ui.Box { align: .Center }) { mut v =>
+        v.col("count", ui.Box { w: .Fill }) { mut v => sub(mut v, p, "n", "Repositories (${hits.len()})") }
+        for agent in apps {
+            let label = if agent == "claude" { "Claude" } else if agent == "gemini" { "Gemini" } else { display_name(agent) }
+            v.col(label, ui.Box { w: .Fixed(width), align: .Center }) { mut v => say(mut v, "l", label, 12.0, BOLD, p.dim) }
+        }
+    }
+    let first = start_of(s, f)
+    for i in first..hits.len() {
+        if i >= first + page_size(s, f) { break }
+        let row = s.repos[hits[i]]
+        let name = row.name.clone()
+        v.row("repo-$name", ui.Box { align: .Center }) { mut v =>
+            v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                host_text(mut v, "name", Named { pre: "", host: name.clone(), post: "" }, 14.0, BOLD, p.text, f.room - width * 5.0 - 4.0)
+                sub(mut v, p, "visibility", row.visibility)
+            }
+            for j in 0..apps.len() {
+                let app = apps[j]
+                let broad = inherited(s.policy, app, name)
+                let on = broad || fw.login_scopes(s.policy, app).contains("repo:$name")
+                let style = v.style(row_style(p, v.scope_id().child(app)))
+                v.row(app, ui.Box { style, w: .Fixed(width), h: .Fixed(36.0), justify: .Center, align: .Center }) { mut v =>
+                    if broad { sub(mut v, p, "all", "All") }
+                    else {
+                        v.on_click(Msg.SelectRepo { name: name.clone(), ix: j, remove: on })
+                        v.describe(if on { ui.CHECKED } else { 0 }, "$app · $name")
+                        let box = v.style(ui.Style { radius: 4.0, border_w: 1.5, border: .Some(if on { p.primary } else { p.control }), bg: .Some(if on { p.primary } else { p.surface }), ..ui.Style.plain() })
+                        v.row("box", ui.Box { style: box, w: .Fixed(19.0), h: .Fixed(19.0), align: .Center, justify: .Center }) { mut v =>
+                            v.decorative()
+                            if on { mark(mut v, "tick", TICK, 11.0, hex(0xFFFFFF)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pager(s, mut v, p, f, "Previous", "Next")
+    sub(mut v, p, "hint", "Select a box to review a change. Manage broader grants under By agent.")
+}

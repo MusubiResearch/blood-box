@@ -181,7 +181,17 @@ Every deny rule in `rules/default.rules` cites a public source. A rules file wit
 
 ## GitHub Logins (Key Door)
 
-By default, boxed agents have **no GitHub credentials**. Sign in with `gh auth login` **outside** the box, then grant scoped repository access from a normal desktop terminal and restart the agent:
+Agents start without GitHub access through your account. Install GitHub CLI and run `gh auth login` on your desktop, outside the box. Open **GitHub** in Blood Firewall with **Ctrl+6**.
+
+1. Search by owner or repository. **Refresh** reloads public, private and internal repositories visible to your desktop account.
+2. Select the checkbox under the agent and confirm the full repository name. **Access includes pushes** if your account can push. Restart the agent after its first grant.
+3. Select a checked box to revoke that grant. **All** means an owner-wide or account-wide grant applies. Manage those grants under **By agent**.
+
+![GitHub repository search and agent permissions with sample repositories](docs/github-repositories.png)
+
+Listing repositories grants no access. If discovery fails, check `gh auth status` on the desktop or use **By agent** to enter a repository URL or `OWNER/PROJECT`. That view also lets you remove grants for repositories that no longer appear in the list.
+
+You can also grant, test and revoke access from a desktop terminal.
 
 ```bash
 bloodfw allow-login codex github.com repo:OWNER/PROJECT
@@ -198,11 +208,17 @@ bloodfw remove-login codex github.com repo:OWNER/PROJECT
 
 ## SSH & Tailscale Devices
 
-Inside the box, `ssh`, `scp`, and Git over SSH route through the firewall's door:
+Open **Tailscale** with **Ctrl+5** on the desktop. Select a device, check or uncheck agents, then confirm the change. Removing access affects new SSH connections. Existing sessions stay open.
+
+![Tailscale device permissions showing a pending Codex grant on a sample device](docs/tailscale-permissions.png)
+
+If a device is offline, reconnect it and refresh the list. A boxed agent cannot check the desktop Tailscale service. For SSH, `check_host` reports **CONDITIONAL** when a hostname passes the initial check without a pinned address. If it resolves to a Tailscale address, the agent needs a matching device grant or equivalent pinned rule.
+
+Inside the box, `ssh`, `scp`, and Git over SSH use the firewall.
 - `bloodfw allow-device APP DEVICE` pins the device's Tailscale IP and opens SSH (port 22) only.
 - Each box gets a filtered, read-only `/etc/ssh/ssh_known_hosts` containing only exact public keys for that app's approved devices—no private keys, `ProxyCommand`, or forwarding rules are imported.
 - Every SSH connection must complete a valid SSH handshake (`SSH-2.0` / `SSH-1.99`). If a pinned name resolves to a different IP, the connection is refused (`device-changed`).
-- SSH to the host machine itself is always blocked in Shield and Strict modes.
+- Shield and Strict block SSH to the host machine unless you explicitly open loopback with a `local APP 22` rule.
 
 > **Warning:** Allowing SSH to a device lets the agent run commands on that device with your login. Blood Firewall cannot inspect traffic inside SSH.
 

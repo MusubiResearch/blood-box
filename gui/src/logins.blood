@@ -2,48 +2,95 @@ namespace fwgui
 
 pub const PAGE_LOGINS: u64 = 7
 
+/// Invalid input must never turn into the empty (all repositories) scope.
+fn repo_name(raw: str) -> str {
+    let url = fw.login_lower(raw.trim())
+    let start: u64 = if url.starts_with("https://github.com/") { 19 } else { 0 }
+    let end = url.len()
+    if end > start && url.ends_with("/") { end -= 1 }
+    let part: view str = url[start..end]
+    if part.ends_with(".git") { end -= 4 }
+    let value: view str = url[start..end]
+    let name = value.to_owned()
+    if fw.valid_repo(name, false) { name.clone() } else { "" }
+}
+
 fn logins_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
-    title(mut v, p, "t", "GitHub logins")
-    if s.boxed { sub(mut v, p, "outside", "Choose logins outside the box from your desktop."); return }
-    if !(s.rules is .Good) { sub(mut v, p, "missing", "Repair the rules file before changing logins."); return }
-    sub(mut v, p, "risk", "Access includes pushes. To limit access to one repository, use bloodfw allow-login APP github.com repo:OWNER/NAME.")
-    let first = start_of(s, f)
-    let apps = known()
-    for i in first..apps.len() {
-        if i >= first + page_size(s, f) { break }
-        let app = apps[i].clone()
-        let scopes = fw.login_scopes(s.policy, app)
-        let enabled = scopes.len() > 0
-        let status = if !enabled { "Off" } else if scopes.contains("") { "All repositories" } else { "${scopes.len()} scopes" }
-        let uses = if i < s.login_counts.len() { "${s.login_counts[i]} requests today" } else { "No activity data" }
-        v.row("login-$app", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.col("info", ui.Box { gap: 3.0 }) { mut v =>
-                say(mut v, "app", display_name(app), 14.0, BOLD, p.text)
-                sub(mut v, p, "status", "$status · $uses")
+    v.row("github", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        title(mut v, p, "t", "GitHub")
+        v.spacer("sp", .Fill, .Hug)
+        if !s.boxed {
+            if s.manual { button(mut v, p, "browse", "Repositories", .Plain, Msg.Browse) }
+            else {
+                button(mut v, p, "manual", "By agent", .Plain, Msg.Manual)
+                button(mut v, p, "refresh", "Refresh", if s.discovery == .Asking { .Dead } else { .Plain }, Msg.RefreshRepos)
             }
-            v.spacer("sp", .Fill, .Hug)
-            if enabled { button(mut v, p, "off", "Remove all", .Plain, Msg.Login { ix: i, allow: false }) }
-            else if s.open == app {
-                button(mut v, p, "yes", "Confirm all repos", .Danger, Msg.Login { ix: i, allow: true })
-                button(mut v, p, "no", "Cancel", .Plain, Msg.AskLogin { ix: apps.len() })
-            } else { button(mut v, p, "on", "Allow all…", .Plain, Msg.AskLogin { ix: i }) }
+        }
+    }
+    if s.boxed { sub(mut v, p, "outside", "Choose access outside the box from your desktop."); return }
+    if !(s.rules is .Good) { sub(mut v, p, "missing", "Repair the rules file before changing access."); return }
+    if !s.manual { repository_list(s, mut v, p, f); return }
+    let apps = known()
+    let ix = s.login_ix
+    let app = apps[ix].clone()
+    let scopes = fw.login_scopes(s.policy, app)
+    v.row("agents", ui.Box { gap: 5.0 }) { mut v =>
+        for i in 0..apps.len() {
+            button(mut v, p, apps[i], display_name(apps[i]), if i == ix { .Chosen } else { .Plain }, Msg.Agent { ix: i })
+        }
+    }
+    let uses = if ix < s.login_counts.len() { " · ${s.login_counts[ix]} requests today" } else { "" }
+    sub(mut v, p, "risk", "${display_name(app)} can push to allowed repositories.$uses")
+    if !scopes.contains("") {
+        v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(p.raised), color: .Some(p.text), border: .Some(p.control), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), ..ui.Style.plain() })
+            v.field("repo-$app", "Owner/repository or GitHub URL", s.repo, ui.FieldSpec { style: st }, |move text| .Repo { text: move text })
+            button(mut v, p, "allow", "Allow repo", .Primary, Msg.Grant { ix })
+        }
+    }
+    if scopes.len() == 0 { sub(mut v, p, "empty", "No repositories allowed.") }
+    let first = start_of(s, f)
+    for i in first..scopes.len() {
+        if i >= first + page_size(s, f) { break }
+        let scope = scopes[i].clone()
+        if scope.is_empty() { say(mut v, "all-$i", "All repositories", 14.0, BOLD, p.text); continue }
+        v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("name", ui.Box { w: .Fill }) { mut v => say(mut v, "label", scope[5..scope.len()], 14.0, BOLD, p.text) }
+            button(mut v, p, "remove", "Remove", .Plain, Msg.Revoke { ix, scope: scope.clone() })
         }
     }
     pager(s, mut v, p, f, "Previous", "Next")
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        if scopes.len() > 0 { button(mut v, p, "off", "Remove all", .Danger, Msg.Login { ix, allow: false }) }
+        else if s.open == app {
+            button(mut v, p, "yes", "Confirm all repositories", .Danger, Msg.Login { ix, allow: true })
+            button(mut v, p, "no", "Cancel", .Plain, Msg.Shut)
+        } else { button(mut v, p, "on", "Allow all repositories…", .Plain, Msg.AskLogin { ix }) }
+    }
 }
 
-fn save_login(mut g: Gui, ix: u64, allow: bool) needs { std.sys.Fs, std.sys.Clock } {
-    if g.boxed || g.page != PAGE_LOGINS || ix >= known().len() { return }
+fn save_login(mut g: Gui, ix: u64, scope: str, allow: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if g.boxed || g.page != PAGE_LOGINS || ix != g.login_ix || ix >= known().len() || !fw.valid_scope(scope) { return }
     let app = known()[ix].clone()
-    if allow && g.open != app { return }
+    if allow && scope.is_empty() && g.open != app { return }
     g.open = ""
     let saved = edit_rules(g.rules_path) { text =>
         let p = fw.parse_rules(text) ?? fw.Policy.empty()
-        if allow && fw.login_scopes(p, app).len() > 0 { .None } else { .Some(fw.edit_login(text, app, "", allow)) }
+        if allow && scope.is_empty() && fw.login_scopes(p, app).len() > 0 { .None }
+        else if allow && fw.login_remains(p, app, scope) { .Some(text.clone()) }
+        else { .Some(fw.edit_login(text, app, scope, allow)) }
     }
-    g.note_bad = !(saved is .Done || saved is .Same)
-    g.note = if g.note_bad { save_problem(saved, g.rules_path) } else if allow { "Restart ${display_name(app)} to use GitHub." } else { "GitHub login removed for ${display_name(app)}." }
     reload(mut g)
+    g.note_bad = !(saved is .Done || saved is .Same)
+    if g.note_bad { g.note = save_problem(saved, g.rules_path); return }
+    g.repo = ""
+    g.from = 0
+    if allow {
+        g.note = if saved is .Same { "Already covered by an existing grant." } else { "Access saved. Restart ${display_name(app)} to use GitHub." }
+    } else if fw.login_remains(g.policy, app, scope) {
+        g.note_bad = true
+        g.note = "Another grant still allows access. Use Remove all to revoke it."
+    } else { g.note = "Access removed for ${display_name(app)}." }
 }
 
 fn login_counts(path: str, day: u64) -> Vec<u64> needs { std.sys.Fs } {

@@ -38,25 +38,30 @@ pub fn start_ask(cmd: std.sys.Command, budget_ns: u64) -> Result<Probe, Ask> nee
 }
 
 /// One quick look: takes what is there and returns at once. None while there is no answer yet.
-pub fn look(mut p: Probe) -> Option<Answer> needs { std.sys.Clock } {
+fn poll_output(mut p: Probe) -> Option<(Ask, str)> needs { std.sys.Clock } {
     let bad = false
     while !p.eof && !bad {
         let more = try {
             if p.child.read_stdout_within(mut p.buf, 0)? == 0 { p.eof = true }
             true
         } catch { std.sys.IoError { kind, .. } => { if kind != .TimedOut { bad = true }; false } }
-        if p.buf.len() > ANSWER_MAX { return .Some(no_list(.BadOutput)) }
+        if p.buf.len() > ANSWER_MAX { return .Some((.BadOutput, "")) }
         if !more { break }
     }
-    if bad { return .Some(no_list(.NotRunning)) }
+    if bad { return .Some((.NotRunning, "")) }
     if p.eof {
-        let ended: Option<std.sys.Exit> = try { p.child.try_wait()? } catch { std.sys.IoError { .. } => return .Some(no_list(.NotRunning)) }
+        let ended: Option<std.sys.Exit> = try { p.child.try_wait()? } catch { std.sys.IoError { .. } => return .Some((.NotRunning, "")) }
         if ended is .Some(exit) {
-            if exit != (.Code { code: 0 }) { return .Some(no_list(.NotRunning)) }
-            return .Some(match (try p.buf.to_str()).ok() { .Some(text) => read_answer(text), .None => no_list(.BadOutput) })
+            if exit != (.Code { code: 0 }) { return .Some((.NotRunning, "")) }
+            return .Some(match (try p.buf.to_str()).ok() { .Some(text) => (.Ready, text.clone()), .None => (.BadOutput, "") })
         }
     }
-    if std.sys.Clock.now() >= p.until { .Some(no_list(.TooSlow)) } else { .None }
+    if std.sys.Clock.now() >= p.until { .Some((.TooSlow, "")) } else { .None }
+}
+
+pub fn look(mut p: Probe) -> Option<Answer> needs { std.sys.Clock } {
+    let .Some((status, text)) = poll_output(mut p) else { return .None }
+    .Some(if status == .Ready { read_answer(text) } else { no_list(status) })
 }
 
 /// Stops the program if it is still running, and cleans up after it.

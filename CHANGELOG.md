@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- GitHub (Ctrl+6) lists repositories from the desktop GitHub CLI account. Search by owner or repository and confirm access per agent. Manual entry remains available under **By agent**.
+- Tailscale (Ctrl+5) shows device availability and per-agent SSH permissions. Blocked SSH messages point to the desktop controls.
+- The read-only `check_host` tool reports conditional SSH access for unpinned hostnames that still need an address check.
+- Arch package revision 0.8.0-4 includes these changes.
 - The app is now called Blood Box everywhere (was Blood Security Box). The package is `blood-box`; the old
   install path stays as a link. Commands are unchanged (`bloodfw`).
 - Built with Blood 0.0.28.

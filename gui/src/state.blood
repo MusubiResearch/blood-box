@@ -175,6 +175,9 @@ pub struct Gui {
     pub page: u64, pub app: str, pub draft: u64, pub show_all: bool, pub open: str, pub from: u64,
     pub unfold: bool, pub raw: bool, pub note: str, pub note_bad: bool,
     // Tailscale devices: the question, its last good answer, and the ticks not saved yet
+    pub repos: Vec<Repository> = [], pub discovery: Ask = .Idle, pub search: str = "", pub manual: bool = false,
+    pub pending_repo: str = "", pub removing: bool = false,
+    pub login_ix: u64 = 0, pub repo: str = "",
     pub login_counts: Vec<u64> = [],
     pub boxed: bool, pub ask: Ask, pub tail: Vec<fw.Device>, pub tail_ok: bool, pub devs: Vec<Dev>, pub dev: str, pub picks: Vec<Pick>,
 }

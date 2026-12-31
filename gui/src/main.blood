@@ -1,12 +1,13 @@
 /// Blood Firewall window (Blood Box, tool 1).
-/// Six pages: Home (one status message, then the apps), Activity (what was blocked and why), Rules, Devices, Logins, About.
+/// Six pages: Home (one status message, then the apps), Activity (what was blocked and why), Rules, Tailscale, GitHub, About.
 /// Home opens a page where one app's mode is picked and then applied with a button.
 /// Re-reads the rules, log and the gate's published state every second.
 namespace fwgui
 
 @derive(Copy, Eq) pub enum Win { Main }
-@derive(Copy, Eq)
 pub enum Msg {
+    Browse, Manual, RefreshRepos, SearchRepos { query: str }, SelectRepo { name: str, ix: u64, remove: bool }, ConfirmRepo, CancelRepo,
+    Agent { ix: u64 }, Repo { text: str }, Grant { ix: u64 }, Revoke { ix: u64, scope: str },
     AskLogin { ix: u64 }, Login { ix: u64, allow: bool },
     Tick, Nav { page: u64 }, OpenApp { ix: u64 }, Draft { mode: u64 }, Apply, Back, Filter { all: bool }, Toggle { ix: u64 }, Shut,
     Turn { to: u64 }, Unfold, Raw, ShowLine { line: u64 }, DismissNote, Escape, FocusApp { ix: u64 }, FocusCard { mode: u64 }, FocusLine { ix: u64 }, Close,
@@ -30,7 +31,8 @@ pub const PAGE_ROWS: u64 = 6
 pub const SHORT_ROWS: u64 = 4
 /// Rows on one page. Everything clickable has to fit in the window, because Tab skips what is scrolled away.
 pub fn page_size(s: Gui, f: Fit) -> u64 {
-    if s.page == PAGE_LOGINS { return if f.short { 3 } else { 5 } }
+    if s.page == PAGE_LOGINS && !s.manual { return if f.short { 3 } else { 5 } }
+    if s.page == PAGE_LOGINS { return if f.short { 1 } else { 3 } }
     let n = if f.short { SHORT_ROWS } else { PAGE_ROWS }
     if s.page == PAGE_RULES { if s.raw || !(s.rules is .Good) { if f.short { 6 } else { 14 } } else { if f.short { 4 } else { 9 } } } else if s.page == PAGE_HOME { if f.short { 3 } else { 6 } } else if s.page == PAGE_DEVICES { if f.short { 3 } else { 6 } } else { n }
 }
@@ -54,7 +56,8 @@ pub fn folded(s: Gui, f: Fit) -> bool {
 }
 
 pub fn list_len(s: Gui, f: Fit) -> u64 {
-    if s.page == PAGE_LOGINS { return known().len() }
+    if s.page == PAGE_LOGINS && !s.manual { return matches_for(s).len() }
+    if s.page == PAGE_LOGINS { return fw.login_scopes(s.policy, known()[s.login_ix]).len() }
     if s.page == PAGE_ACTIVITY { if s.show_all { s.feed.len() } else { s.hits.len() } }
     else if s.page == PAGE_RULES { if s.raw || !(s.rules is .Good) { s.rules_text.lines().len() } else { rule_items(s.policy).len() } }
     else if s.page == PAGE_HOME { shown_apps(s, f).len() } else if s.page == PAGE_DEVICES { s.devs.len() } else { 0 }
@@ -79,10 +82,10 @@ fn line_id(ix: u64) -> ui.Id { content_id().child("list").index(ix) }
 fn tab(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, page: u64, label: str) {
     let on = s.page == page || (page == PAGE_HOME && s.page == PAGE_MODE) || (page == PAGE_DEVICES && s.page == PAGE_DEVICE)
     let st = v.style(ui.Style { bg: .Some(if on { p.raised } else { p.surface }), hover_bg: .Some(p.raised), pressed_bg: .Some(p.raised), radius: 6.0, focus_for: v.scope_id().child(label), ..ui.Style.plain() })
-    v.col(label, ui.Box { style: st, w: if f.low_tabs { .Fill } else { .Hug }, align: .Center, gap: 3.0, pad: ui.Insets { left: if f.low_tabs { 4.0 } else { 14.0 }, right: if f.low_tabs { 4.0 } else { 14.0 }, top: 7.0, bottom: 5.0 } }) { mut v =>
+    v.col(label, ui.Box { style: st, w: if f.low_tabs { .Fill } else { .Hug }, align: .Center, gap: 3.0, pad: ui.Insets { left: if f.low_tabs { 1.0 } else { 12.0 }, right: if f.low_tabs { 1.0 } else { 12.0 }, top: 7.0, bottom: 5.0 } }) { mut v =>
         v.on_click(Msg.Nav { page })
         v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-        say(mut v, "t", label, 13.0, if on { BOLD } else { REG }, if on { p.text } else { p.dim })
+        say(mut v, "t", label, if f.narrow { 12.0 } else { 13.0 }, if on { BOLD } else { REG }, if on { p.text } else { p.dim })
         let bar = v.style(ui.Style { bg: .Some(if on { p.text } else { p.surface }), ..ui.Style.plain() })
         v.row("u", ui.Box { style: bar, w: .Fixed(if f.low_tabs { 60.0 } else { 44.0 }), h: .Fixed(2.0) }) { mut v => v.decorative() }
     }
@@ -93,8 +96,8 @@ fn tabs(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
         tab(s, mut v, p, f, PAGE_HOME, "Home")
         tab(s, mut v, p, f, PAGE_ACTIVITY, "Activity")
         tab(s, mut v, p, f, PAGE_RULES, "Rules")
-        tab(s, mut v, p, f, PAGE_DEVICES, "Devices")
-        tab(s, mut v, p, f, PAGE_LOGINS, "Logins")
+        tab(s, mut v, p, f, PAGE_DEVICES, "Tailscale")
+        tab(s, mut v, p, f, PAGE_LOGINS, "GitHub")
         tab(s, mut v, p, f, PAGE_ABOUT, "About")
     }
 }
@@ -458,6 +461,7 @@ pub fn draw(_w: Win, s: Gui, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_RULES })
     v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_ABOUT })
     v.key(.Char { ch: '5' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_DEVICES })
+    v.key(.Char { ch: '6' }, ui.Mods { cmd: true }, Msg.Nav { page: PAGE_LOGINS })
     v.key(.Escape, ui.Mods {}, Msg.Escape)
     let from = start_of(s, f)
     let per = page_size(s, f)
@@ -484,7 +488,12 @@ pub fn draw(_w: Win, s: Gui, mut v: ui.View<Msg>) {
 
 // ---------- what each action does ----------
 
-fn go(mut s: Gui, page: u64) { s.page = page; s.from = 0; s.open = ""; s.note = ""; s.picks = [] }
+fn go(mut s: Gui, page: u64) {
+    s.manual = false
+    s.pending_repo = ""
+    s.search = ""
+    if page == PAGE_LOGINS { request_repos(mut s) }
+    s.page = page; s.repo = ""; s.from = 0; s.open = ""; s.note = ""; s.picks = [] }
 
 /// Leave the mode or device page without saving, and put the focus back on the row it was opened from.
 fn leave(mut s: Gui, mut cmds: ui.Cmds<Msg>) {
@@ -500,8 +509,25 @@ fn leave(mut s: Gui, mut cmds: ui.Cmds<Msg>) {
 
 pub fn on(mut s: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock } {
     match move msg {
+        .Browse => { s.manual = false; s.repo = ""; s.from = 0; s.open = ""; s.note = "" }
+        .Manual => { s.manual = true; s.pending_repo = ""; s.from = 0; s.note = "" }
+        .RefreshRepos => if s.page == PAGE_LOGINS { request_repos(mut s) }
+        .SearchRepos { query } => { s.search = move query; s.from = 0; s.pending_repo = "" }
+        .SelectRepo { name, ix, remove } => select_repo(mut s, name, ix, remove)
+        .ConfirmRepo => confirm_repo(mut s)
+        .CancelRepo => s.pending_repo = ""
+        .Agent { ix } => if ix < known().len() {
+            s.login_ix = ix; s.from = 0; s.repo = ""; s.open = ""; s.note = ""
+        }
+        .Repo { text } => { s.repo = move text; s.open = ""; s.note = "" }
+        .Grant { ix } => {
+            let name = repo_name(s.repo)
+            if name.is_empty() { s.note_bad = true; s.note = "Enter owner/repository or a GitHub repository URL." }
+            else { save_login(mut s, ix, "repo:$name", true) }
+        }
+        .Revoke { ix, scope } => if !scope.is_empty() { save_login(mut s, ix, scope, false) }
         .AskLogin { ix } => { s.open = if ix < known().len() { known()[ix].clone() } else { "" } }
-        .Login { ix, allow } => save_login(mut s, ix, allow)
+        .Login { ix, allow } => save_login(mut s, ix, "", allow)
         .Tick => reload(mut s)
         .Nav { page } => { go(mut s, page); if page == PAGE_DEVICES { ask_devices(mut s) } }
         .OpenApp { ix } => if ix < s.rows.len() && s.rules is .Good {
@@ -525,7 +551,7 @@ pub fn on(mut s: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs,
         .Raw => { s.raw = !s.raw; s.from = 0 }
         .ShowLine { line } => { go(mut s, PAGE_RULES); if line > 0 { s.from = line - 1 } }
         .DismissNote => s.note = ""
-        .Escape => if s.page == PAGE_MODE || s.page == PAGE_DEVICE { s.note = ""; leave(mut s, mut cmds) } else if !s.open.is_empty() { s.open = "" } else { s.note = "" }
+        .Escape => if !s.pending_repo.is_empty() { s.pending_repo = "" } else if s.page == PAGE_MODE || s.page == PAGE_DEVICE { s.note = ""; leave(mut s, mut cmds) } else if !s.open.is_empty() { s.open = "" } else { s.note = "" }
         .FocusApp { ix } => if ix < s.rows.len() { cmds.focus(app_id(s, ix)) }
         .FocusCard { mode } => cmds.focus(card_id(mode))
         .FocusLine { ix } => cmds.focus(line_id(ix))
@@ -555,7 +581,7 @@ fn shell(s: Gui, mut sh: ui.app.Shell<Win, Msg>) {
         theme: if s.light { .Light } else { .Dark }
     })
     sh.every("tick", std.time.seconds(1), Msg.Tick)
-    if s.ask is .Asking { sh.every("ask", std.time.millis(60), Msg.Look) }
+    if s.ask is .Asking || s.discovery is .Asking { sh.every("ask", std.time.millis(60), Msg.Look) }
     sh.on_close(Msg.Close)
 }
 
@@ -575,12 +601,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Proc
     s.boxed = in_box()
     if s.page == PAGE_DEVICES { ask_devices(mut s) }
     let bin = std.sys.Env.var("BLOODFW_TAILSCALE_BIN") ?? "tailscale"
+    if s.page == PAGE_LOGINS { request_repos(mut s) }
+    let github: Option<Probe> = .None
     let probe: Option<Probe> = .None
     let pics = read_logos(find_assets())
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
-        while r.next(mut s, shell, draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds); serve_ask(mut s, mut probe, bin) }) {
+        while r.next(mut s, shell, draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds); serve_ask(mut s, mut probe, bin); serve_repos(mut s, mut github) }) {
             if !s.logos_tried {
                 let got: Vec<Logo> = []
                 let opened = r.with_window(Win.Main) { mut w =>
@@ -589,6 +617,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Proc
                 if opened { s.logos = got; s.logos_tried = true }
             }
         }
+        match move github { .Some(p) => end_ask(move p), .None => {} }
         match move probe { .Some(p) => end_ask(move p), .None => {} }
     }
     0

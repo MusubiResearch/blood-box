@@ -3,7 +3,7 @@
 #   BLOODFW_WINDOW=1 makepkg -si    also the window (needs wgpu-native v29, see README.md)
 pkgname=blood-box
 pkgver=0.8.0
-pkgrel=3
+pkgrel=4
 pkgdesc="Blood Firewall: AI apps keep their internet, trackers stay home (written in Blood)"
 arch=('x86_64')
 license=('MIT')

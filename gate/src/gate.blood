@@ -1002,6 +1002,7 @@ pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys
             std.sys.Stdio.eprintln("Run outside the box to check and update it: bloodfw devices, then bloodfw allow-device $app $host")
         } else {
             std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host (port $port) for $app.")
+            std.sys.Stdio.eprintln("For Tailscale SSH, open Blood Firewall > Tailscale on the desktop, select the device and check access for $app.")
             std.sys.Stdio.eprintln("Run outside the box:")
             std.sys.Stdio.eprintln("  - For a Tailscale device: bloodfw allow-device $app $host")
             std.sys.Stdio.eprintln("  - For another server: add 'ssh $app $host' to the rules file (or 'ssh $app $host <ip>' for a home network device)")

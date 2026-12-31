@@ -306,7 +306,7 @@ fn act(mut m: Sim, mut g: Gui, ev: ui.Input) needs { std.sys.Fs, std.sys.Clock }
     m.scene.input_with(mut got, ev, { _q, mut v => draw(.Main, g, mut v) }, { mut q, move msg, move c => q.push(msg); c })
     for msg in got {
         let cmds = ui.Cmds.new<Msg>()
-        on(mut g, msg, mut cmds)
+        on(mut g, msg.clone(), mut cmds)
         let to = ui.Id.none()
         if cmds.pop() is .Some(e) { if e is .Focus { key } { to = key } }
         let none: Vec<Msg> = []
@@ -375,7 +375,7 @@ test "window: picking a card never writes, applying writes once" {
         assert at("/r")? == after
     }
 }
-fn on_msg(mut g: Gui, msg: Msg) needs { std.sys.Fs, std.sys.Clock } { let c = ui.Cmds.new<Msg>(); on(mut g, msg, mut c) }
+fn on_msg(mut g: Gui, msg: Msg) needs { std.sys.Fs, std.sys.Clock } { let c = ui.Cmds.new<Msg>(); on(mut g, msg.clone(), mut c) }
 
 test "window: with unusable rules an app cannot be opened" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
@@ -614,7 +614,8 @@ test "GitHub login needs confirmation and removal takes all scopes away" {
         let g = open_gui()
         let m = sim(940.0, 720.0)
         frame(mut m, g)
-        assert click(mut m, mut g, tab_id("Logins")) && g.page == PAGE_LOGINS
+        assert click(mut m, mut g, tab_id("GitHub")) && g.page == PAGE_LOGINS
+        on_msg(mut g, .Agent { ix: 1 })
         on_msg(mut g, .Login { ix: 1, allow: true })
         assert g.policy.logins.len() == 0
         on_msg(mut g, .AskLogin { ix: 1 })
@@ -626,5 +627,161 @@ test "GitHub login needs confirmation and removal takes all scopes away" {
         on_msg(mut g, .AskLogin { ix: 1 })
         on_msg(mut g, .Login { ix: 1, allow: true })
         assert g.policy.logins.len() == 0
+    }
+}
+
+test "GitHub tab adds and removes only the selected repository" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        let m = sim(480.0, 560.0)
+        frame(mut m, g)
+        ctrl(mut m, mut g, '6')
+        assert g.page == PAGE_LOGINS
+        let c = content_id()
+        assert click(mut m, mut g, c.child("github").child("manual"))
+        assert inside(m, c.child("agents").child("grok"))
+        assert click(mut m, mut g, c.child("agents").child("codex"))
+        assert g.login_ix == 1
+        let add = c.child("add")
+        assert click(mut m, mut g, add.child("repo-codex"))
+        act(mut m, mut g, .Commit { text: "https://github.com/Demo/Project.git" })
+        assert g.repo == "https://github.com/Demo/Project.git"
+        assert click(mut m, mut g, add.child("allow"))
+        assert fw.login_scopes(g.policy, "codex").contains("repo:demo/project")
+        assert fw.login_scopes(g.policy, "claude").len() == 0
+        on_msg(mut g, .Repo { text: "demo/second" })
+        on_msg(mut g, .Grant { ix: 1 })
+        frame(mut m, g)
+        assert click(mut m, mut g, c.index(0).child("remove"))
+        assert !fw.login_scopes(g.policy, "codex").contains("repo:demo/project")
+        assert fw.login_scopes(g.policy, "codex").contains("repo:demo/second")
+    }
+}
+
+test "GitHub single repository grants reject broad or malformed inputs and stale clicks" {
+    assert repo_name(" Demo/Test-1 ") == "demo/test-1"
+    for bad in ["", "demo/*", "demo/..", "https://other.example/demo/repo", "demo/repo\nmode * off", "demo/repo/issues"] {
+        assert repo_name(bad).is_empty()
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        on_msg(mut g, .Nav { page: PAGE_LOGINS })
+        on_msg(mut g, .Repo { text: "demo/*" })
+        on_msg(mut g, .Grant { ix: 0 })
+        assert g.note_bad && g.policy.logins.len() == 0
+        on_msg(mut g, .Repo { text: "demo/test" })
+        on_msg(mut g, .Grant { ix: 1 })
+        assert g.policy.logins.len() == 0
+        g.boxed = true
+        on_msg(mut g, .Grant { ix: 0 })
+        assert g.policy.logins.len() == 0
+    }
+}
+
+test "GitHub confirmation resets on switching agents and overlapping access stays visible" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        on_msg(mut g, .Nav { page: PAGE_LOGINS })
+        on_msg(mut g, .AskLogin { ix: 0 })
+        on_msg(mut g, .Agent { ix: 1 })
+        on_msg(mut g, .Agent { ix: 0 })
+        on_msg(mut g, .Login { ix: 0, allow: true })
+        assert g.policy.logins.len() == 0
+        on_msg(mut g, .Repo { text: "demo/one" })
+        on_msg(mut g, .Grant { ix: 0 })
+        std.sys.write_text("/r", fw.edit_login(g.rules_text, "claude", "repo:demo/*", true))?
+        on_msg(mut g, .Revoke { ix: 0, scope: "repo:demo/one" })
+        assert g.note_bad && fw.login_scopes(g.policy, "claude").contains("repo:demo/*")
+        on_msg(mut g, .Login { ix: 0, allow: false })
+        assert g.policy.logins.len() == 0
+    }
+}
+
+const REPO_LIST: str = "Team/Zebra\tprivate\nDemo/Sample\tpublic\nTeam/Builder\tinternal\nTeam/Other\tprivate\n"
+
+test "GitHub discovery filters groups and confirms one agent and repository at small window size" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        let m = sim(480.0, 560.0)
+        frame(mut m, g)
+        ctrl(mut m, mut g, '6')
+        assert g.discovery == .Asking && !g.manual
+        receive_repos(mut g, .Ready, REPO_LIST)
+        assert g.repos[0].name == "demo/sample" && g.repos[1].name == "team/builder"
+        assert g.repos[1].visibility == "internal" && g.policy.logins.len() == 0
+        let fresh = sim(480.0, 560.0)
+        frame(mut fresh, g)
+        let c = content_id()
+        assert matches_for(g).len() == 4
+        assert g.repos[2].name == "team/other"
+        assert shown_text(fresh).contains("Repositories (4)")
+        assert inside(fresh, c.child("search"))
+        assert inside(fresh, c.child("repo-team/other").child("grok"))
+        assert click(mut fresh, mut g, c.child("pager").child("next"))
+        assert inside(fresh, c.child("repo-team/zebra").child("codex"))
+        assert click(mut fresh, mut g, c.child("search"))
+        act(mut fresh, mut g, .Commit { text: "BUil" })
+        assert matches_for(g).len() == 1 && g.from == 0
+        let cell = c.child("repo-team/builder").child("codex")
+        assert click(mut fresh, mut g, cell)
+        assert g.pending_repo == "team/builder" && text_of("/r") == RULES
+        assert click(mut fresh, mut g, c.child("confirm").child("cancel"))
+        assert text_of("/r") == RULES
+        assert click(mut fresh, mut g, cell)
+        assert click(mut fresh, mut g, c.child("confirm").child("save"))
+        assert g.policy.logins.len() == 1 && fw.login_scopes(g.policy, "codex").contains("repo:team/builder")
+        assert click(mut fresh, mut g, cell) && g.removing
+        assert click(mut fresh, mut g, c.child("confirm").child("save"))
+        assert g.policy.logins.len() == 0
+        assert click(mut fresh, mut g, c.child("github").child("refresh"))
+        assert g.discovery == .Asking && g.repos.len() == 0
+    }
+}
+
+test "GitHub discovery fails closed on malformed, partial and unavailable results" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let g = open_gui()
+        on_msg(mut g, .Nav { page: PAGE_LOGINS })
+        for bad in ["org/*\tprivate", "org/a\tpublic\ninvalid", "other/repo\tunknown", "x/y\tpublic\tbad"] {
+            receive_repos(mut g, .Ready, bad)
+            assert g.discovery == .BadOutput && g.repos.len() == 0
+        }
+        let failures: Vec<Ask> = [.TooSlow, .NotInstalled, .NotRunning, .BadOutput]
+        for why in failures {
+            receive_repos(mut g, why, REPO_LIST)
+            assert g.repos.len() == 0 && view(g, 940.0, 720.0).contains("Enter repository manually")
+        }
+        receive_repos(mut g, .Ready, "")
+        assert view(g, 940.0, 720.0).contains("No repositories found")
+        g.boxed = true
+        on_msg(mut g, .RefreshRepos)
+        assert g.discovery != .Asking
+        receive_repos(mut g, .Ready, REPO_LIST)
+        assert g.repos.len() == 0 && text_of("/r") == RULES
+    }
+}
+
+test "GitHub discovery respects inherited grants and invalidates pending selections" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        seed()?
+        let rules = fw.edit_login(RULES, "codex", "repo:team/*", true)
+        std.sys.write_text("/r", rules)?
+        let g = open_gui()
+        on_msg(mut g, .Nav { page: PAGE_LOGINS })
+        receive_repos(mut g, .Ready, REPO_LIST)
+        select_repo(mut g, "team/builder", 1, true)
+        assert g.pending_repo.is_empty()
+        select_repo(mut g, "team/absent", 0, false)
+        assert g.pending_repo.is_empty()
+        select_repo(mut g, "team/builder", 0, false)
+        assert !g.pending_repo.is_empty()
+        on_msg(mut g, .RefreshRepos)
+        on_msg(mut g, .ConfirmRepo)
+        assert text_of("/r") == rules
     }
 }
