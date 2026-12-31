@@ -94,7 +94,7 @@ pub fn serve_ask(mut g: Gui, mut probe: Option<Probe>, bin: str) needs { std.sys
     }
 }
 
-/// True inside the Blood Firewall box. The same four signs `bloodfw` looks for.
+/// True inside the BloodBox sandbox. The same four signs `bloodfw` looks for.
 pub fn in_box() -> bool needs { std.sys.Env, std.sys.Fs } {
     if !(std.sys.Env.var("BLOODFW_APP") ?? "").is_empty() { return true }
     for k in ["HTTPS_PROXY", "ALL_PROXY"] { if (std.sys.Env.var(k) ?? "") == "http://127.0.0.1:18080" { return true } }

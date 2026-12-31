@@ -1,10 +1,10 @@
-# Blood Box: local Arch package, built from this source folder. Not published anywhere.
+# BloodBox: local Arch package, built from this source folder. Not published anywhere.
 #   makepkg -si                     gate, command line and MCP
 #   BLOODFW_WINDOW=1 makepkg -si    also the window (needs wgpu-native v29, see README.md)
 pkgname=blood-box
 pkgver=0.8.0
-pkgrel=5
-pkgdesc="Blood Firewall: AI apps keep their internet, trackers stay home (written in Blood)"
+pkgrel=6
+pkgdesc="BloodBox: AI apps keep their internet, trackers stay home (written in Blood)"
 arch=('x86_64')
 license=('MIT')
 # The package was called blood-security-box. This one takes its place.

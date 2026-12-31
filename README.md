@@ -1,44 +1,40 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/lockup-on-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/logo/lockup-on-light.svg">
-  <img alt="Blood Box" src="docs/logo/lockup-on-dark.svg" width="320">
-</picture>
+<img src="app/blood-firewall.svg" alt="" width="84">
 
-# Blood Box
+# BloodBox
 
-**Local-first Linux containment, network firewall, and credential doors for AI coding agents.**
+**Control what your AI coding agents can access on Linux.**
 
-*AI agents keep their internet. Trackers, private networks, and host credentials stay out.*
+Run each agent in its own workspace. Choose which sites it can reach, which GitHub repositories it can use and which Tailscale devices it can connect to.
 
 [![Version](https://img.shields.io/badge/version-0.8.0-b91c1c?style=flat-square)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-222222?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20(Omarchy%20%2F%20Arch)-1793d1?style=flat-square)](#install)
 [![Language](https://img.shields.io/badge/written%20in-Blood%200.0.28-881337?style=flat-square)](https://blood-lang.org)
 
-[Overview](#overview) • [Architecture](#architecture) • [Quickstart](#install) • [CLI & Rules](#usage) • [Key Door & Devices](#github-logins-key-door) • [Benchmarks](#benchmarks) • [Security Model](#security-model--limits)
+[Overview](#overview) • [Architecture](#architecture) • [Quickstart](#install) • [CLI & Rules](#usage) • [GitHub](#github-logins-key-door) • [Tailscale](#ssh--tailscale-devices) • [Benchmarks](#benchmarks) • [Security Model](#security-model--limits)
 
 </div>
 
 ---
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="Blood Box — Blood Firewall native window showing Filtering on, blocked telemetry, and per-app Shield modes" width="860">
+  <img src="docs/screenshot.png" alt="BloodBox Home with network activity and filtering modes for each agent" width="860">
 </p>
 
-> **Early software.** Written in [Blood](https://blood-lang.org) 0.0.28 (pre-alpha). Blood Box is a local-first privacy and containment layer that keeps agents from phoning home or wandering across your filesystem and network. It is not a hardened VM boundary against hostile kernel exploits.
+> **Early software.** Written in [Blood](https://blood-lang.org) 0.0.28 (pre-alpha). BloodBox is a local-first privacy and containment layer that keeps agents from phoning home or wandering across your filesystem and network. It is not a hardened VM boundary against hostile kernel exploits.
 
 ---
 
 ## Overview
 
-**Blood Box** by **Musubi Research** gives every AI coding agent (Claude Code, Codex, Gemini CLI, Cursor, Grok, and custom CLIs) its own isolated Linux environment—no Docker daemon or container images required.
+**BloodBox** by **Musubi Research** gives every AI coding agent (Claude Code, Codex, Gemini CLI, Cursor, Grok, and custom CLIs) its own isolated Linux environment—no Docker daemon or container images required.
 
 | Component | Role |
 |---|---|
-| **Blood Box** | Bubblewrap + Landlock isolation with a persistent private home per agent, explicit project folder approvals, and stripped environment variables. |
-| **Blood Firewall** | ~4 MB CONNECT proxy gate that inspects every resolved IP and TLS ClientHello SNI, blocks telemetry and private LAN/Tailscale addresses, and fails closed. |
+| **Agent sandbox** | Bubblewrap + Landlock isolation with a persistent private home per agent, explicit project folder approvals, and stripped environment variables. |
+| **Firewall** | ~4 MB CONNECT proxy gate that inspects every resolved IP and TLS ClientHello SNI, blocks telemetry and private LAN/Tailscale addresses, and fails closed. |
 | **Device Access** | Per-app SSH & Tailscale allowlisting with pinned IPs, filtered `known_hosts`, and zero private-key exposure inside the box. |
 | **Key Door** | Brokered GitHub HTTPS login outside the box—agents can fetch/push only to scoped repositories without ever seeing your `gh` token. |
 | **Native Window & MCP** | Optional native `bloodfw-gui` desktop app (Wayland/wgpu) and read-only `bloodfw-mcp` server so agents can inspect status without changing rules. |
@@ -64,7 +60,7 @@
                     │ per-app Unix socket           │ loopback :18081
                     ▼                               ▼
 ┌────────────────────────────────────┐   ┌─────────────────────────────┐
-│  Blood Firewall Gate (~4 MB)       │   │  Key Door (bloodfw-login)   │
+│  BloodBox gate (~4 MB)             │   │  Key Door (bloodfw-login)   │
 │  • Verifies resolved IP & TLS SNI  │   │  • Uses host `gh` outside   │
 │  • Blocks telemetry & private IPs  │   │  • Enforces repo scopes     │
 │  • Model-checked reload & policy   │   │  • Never leaks credentials  │
@@ -121,6 +117,10 @@ bloodfw-setup --t3 --mcp          # optional: wire T3 Code (close it first) and 
 ```
 
 Binaries install under `/usr/lib/blood-box` (owned by root). Your rules and state live in your real home (`~/.config/bloodfw/rules`, `~/.local/state/bloodfw`), which boxed agents cannot see or modify.
+
+### Desktop controls
+
+Open **BloodBox** from the application launcher or run `bloodfw-gui` if you installed the desktop window. **Home** shows each agent’s filtering mode. **Activity** shows connections and **Rules** shows the policy. Use [GitHub](#github-logins-key-door) for repository access and [Tailscale](#ssh--tailscale-devices) for device access.
 
 ### First Use
 Open a new terminal, initialize private homes, approve a project folder, and launch:
@@ -181,7 +181,7 @@ Every deny rule in `rules/default.rules` cites a public source. A rules file wit
 
 ## GitHub Logins (Key Door)
 
-Agents start without GitHub access through your account. Install GitHub CLI and run `gh auth login` on your desktop, outside the box. Open **GitHub** in Blood Firewall with **Ctrl+6**.
+Agents start without GitHub access through your account. Install GitHub CLI and run `gh auth login` on your desktop, outside the box. Open **GitHub** in BloodBox with **Ctrl+6**.
 
 1. Search by owner or repository. **Refresh** reloads public, private and internal repositories visible to your desktop account.
 2. Select the checkbox under the agent and confirm the full repository name. **Access includes pushes** if your account can push. Restart the agent after its first grant.
@@ -217,10 +217,10 @@ curl --noproxy '*' --fail-with-body --data '' \
   "http://127.0.0.1:18081/github.com/OWNER/PROJECT/releases/$tag/$sha"
 ```
 
-Blood Box asks on the desktop each time. Check the agent, repository, tag and full commit, then choose **Publish** or **Cancel**. Without a desktop or confirmation, publication is refused. The prompt expires after 60 seconds. After cancellation, wait up to 90 seconds before asking again.
+BloodBox asks on the desktop each time. Check the agent, repository, tag and full commit, then choose **Publish** or **Cancel**. Without a desktop or confirmation, publication is refused. The prompt expires after 60 seconds. After cancellation, wait up to 90 seconds before asking again.
 
 - This creates a published release with GitHub-generated notes. It cannot edit or delete releases, upload assets or send arbitrary API requests. Version tags start with a digit or `v` and a digit, followed by letters, digits, dots, underscores or hyphens. Use a lightweight tag or a single annotated tag pointing to a commit.
-- Protect release tags against changes. GitHub resolves existing tags at publication time. Blood Box checks the tag before and after confirmation and again after creation, but a concurrent change can still affect the release. If the response is interrupted or uncertain, check GitHub before retrying. No automatic retry or rollback occurs.
+- Protect release tags against changes. GitHub resolves existing tags at publication time. BloodBox checks the tag before and after confirmation and again after creation, but a concurrent change can still affect the release. If the response is interrupted or uncertain, check GitHub before retrying. No automatic retry or rollback occurs.
 - HTTP 201 returns the release link. Check repository approval for 403, pending requests or tag mismatch for 409, and desktop login, Zenity and gate access for 502. The login log records the tag and commit. A failed verification can log a denial even after GitHub created a release.
 
 ---
@@ -239,7 +239,7 @@ Inside the box, `ssh`, `scp`, and Git over SSH use the firewall.
 - Every SSH connection must complete a valid SSH handshake (`SSH-2.0` / `SSH-1.99`). If a pinned name resolves to a different IP, the connection is refused (`device-changed`).
 - Shield and Strict block SSH to the host machine unless you explicitly open loopback with a `local APP 22` rule.
 
-> **Warning:** Allowing SSH to a device lets the agent run commands on that device with your login. Blood Firewall cannot inspect traffic inside SSH.
+> **Warning:** Allowing SSH to a device lets the agent run commands on that device with your login. BloodBox cannot inspect traffic inside SSH.
 
 ---
 
@@ -254,7 +254,7 @@ Inside the box, `ssh`, `scp`, and Git over SSH use the firewall.
 - **Connection limits:** 15s handshake timeout, 128 open connections per app (384 total), 512 KB buffer per connection, 8 KB max `CONNECT` request.
 
 ### Profiles & Environment
-- **Strict profile (`claude` and most apps):** Nested user namespaces disabled; Landlock blocks outside Unix sockets and signals. (Leave Claude Code's inner bash sandbox off inside Blood Box.)
+- **Strict profile (`claude` and most apps):** Nested user namespaces disabled; Landlock blocks outside Unix sockets and signals. (Leave Claude Code's inner bash sandbox off inside BloodBox.)
 - **Relaxed profile (`codex` only):** Allows nested user namespaces and scope-only Landlock so Codex's own inner sandbox can start.
 - **Environment isolation:** Starts empty; forwards only terminal/locale/editor, proxy, `BLOODFW_APP`, `T3CODE_*`/`MCP_*`, and that agent's own maker API variables. Never forwards another maker's keys, `LD_*`, `DBUS_*`, `SSH_*`, `GIT_SSH_COMMAND`, or `*_CONFIG_DIR`.
 - **Bypass:** `BLOODFW_BYPASS=1 <agent>` skips the firewall from a normal host terminal only; it is stripped and ignored inside the box.

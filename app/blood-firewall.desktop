@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Blood Firewall
-GenericName=AI App Firewall
-Comment=AI apps keep their internet. Trackers stay home.
+Name=BloodBox
+GenericName=AI Agent Firewall
+Comment=Manage agent network access, GitHub repositories and Tailscale devices.
 Exec=bloodfw-gui
 Icon=blood-firewall
 Terminal=false
 Categories=System;Security;
-Keywords=firewall;privacy;telemetry;claude;codex;ai;blood;
+Keywords=firewall;privacy;telemetry;claude;codex;ai;blood;github;tailscale;
 StartupWMClass=bloodfw-gui

@@ -513,6 +513,7 @@ fn shown_text(m: Sim) -> str {
 fn check_about(m: Sim, g: Gui) {
     assert g.page == PAGE_ABOUT
     let t = shown_text(m)
+    assert t.contains("BloodBox") && !t.contains("part of ")
     assert t.contains("Version $VERSION")
     assert t.contains("Made by Pablo Navarro (pablothethinker.com). Published by Musubi Research.")
     assert t.contains("AI apps keep their internet while known trackers are blocked")

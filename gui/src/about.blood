@@ -1,6 +1,7 @@
 /// The About page: what this is, who made it, and what it does not do.
 namespace fwgui
 
+pub const PRODUCT_NAME: str = "BloodBox"
 pub const VERSION: str = "0.8.0"
 /// The public name of the maker, as in LICENSE. These three lines are the only place the credits are written.
 pub const MAKER: str = "Pablo Navarro"
@@ -11,7 +12,7 @@ pub struct Note { pub head: str, pub text: str }
 
 pub fn about_notes() -> Vec<Note> {
     [
-        Note { head: "What it is for", text: "Blood Firewall lets AI apps keep their internet while known trackers are blocked. You choose what each app may reach, and you can see what was blocked." },
+        Note { head: "What it is for", text: "BloodBox lets AI apps keep their internet while known trackers are blocked. Choose which sites, GitHub repositories and Tailscale devices each app can reach." },
         Note { head: "Who made it", text: "Made by $MAKER ($MAKER_SITE). Published by $PUBLISHER." },
         Note { head: "What it does not do", text: "It is a privacy tool, not a hard wall against hostile code. It is early software. It cannot block a tracker that shares an address with a service the app needs. Codex's box can use sockets left open in its projects." },
         Note { head: "License", text: "MIT: free to use, change and share. Written in Blood, a programming language with the same license." },
@@ -23,8 +24,8 @@ fn about_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {
     v.row("who", ui.Box { gap: 14.0, align: .Center }) { mut v =>
         app_icon(s, mut v, "logo", "blood-firewall", if f.short { 44.0 } else { 64.0 })
         v.col("t", ui.Box { gap: 2.0 }) { mut v =>
-            title(mut v, p, "n", "Blood Firewall")
-            sub(mut v, p, "ver", "Version $VERSION · part of Blood Box")
+            title(mut v, p, "n", PRODUCT_NAME)
+            sub(mut v, p, "ver", "Version $VERSION")
         }
     }
     let notes = about_notes()

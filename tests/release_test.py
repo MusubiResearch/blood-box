@@ -72,7 +72,7 @@ class Release(unittest.TestCase):
             self.assertEqual(self.call(), 201)
         self.assertEqual(len(self.prompts), 2)
         self.assertEqual(len(self.posts), 2)
-        for word in ("codex", "demo/project", SHA, "v1.2.3-4", "--default-cancel", "--no-markup"):
+        for word in ("--title=BloodBox", "codex", "demo/project", SHA, "v1.2.3-4", "--default-cancel", "--no-markup"):
             self.assertIn(word, " ".join(self.prompts[0]))
         self.assertEqual(self.posts[0], dict(tag_name="v1.2.3-4", target_commitish=SHA,
                                             generate_release_notes=True))

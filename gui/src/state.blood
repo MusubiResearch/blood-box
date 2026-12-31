@@ -360,10 +360,10 @@ pub fn banner(s: Gui) -> Banner {
         .AppOff => off_banner(s),
         .NoApp => Banner {
             tone: .Mute, chip: "No apps yet", head: "Ready, but no app has used it yet",
-            text: "The firewall is running. An app is only filtered when it starts through Blood Firewall.",
+            text: "The firewall is running. An app is only filtered when it starts through BloodBox.",
             next: "Next: start an app through it. For example:", code: "bloodfw run claude", line: 0,
         },
-        .Normal => Banner { tone: .Ok, chip: "Filtering on", head: "Filtering is on", text: "Apps started through Blood Firewall are checked against your rules.", next: "", code: "", line: 0 },
+        .Normal => Banner { tone: .Ok, chip: "Filtering on", head: "Filtering is on", text: "Apps started through BloodBox are checked against your rules.", next: "", code: "", line: 0 },
     }
 }
 

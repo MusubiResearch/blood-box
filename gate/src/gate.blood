@@ -1,4 +1,4 @@
-/// Blood Firewall gate: a local HTTP CONNECT proxy. One listener per app (127.0.0.1:<port>).
+/// BloodBox gate: a local HTTP CONNECT proxy. One listener per app (127.0.0.1:<port>).
 /// Every connection: read CONNECT host:port, ask the rules, check the TLS name matches, then relay.
 /// One thread, every socket non-blocking, one epoll queue. Rules file re-read every second.
 /// Logs one JSON line per connection to stdout, and publishes what it is doing (see `fw.State`).
@@ -951,7 +951,7 @@ pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys
         std.os.into_raw(move f)
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("bloodfw: Blood Firewall gate is not reachable on 127.0.0.1:$door_port")
+            std.sys.Stdio.eprintln("bloodfw: BloodBox gate is not reachable on 127.0.0.1:$door_port")
             return 1
         }
     }
@@ -960,7 +960,7 @@ pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys
     let req = std.bytes.Bytes.new()
     req.push_str("CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n")
     if flush_buf(sfd, mut req).is_none() || req.len() > 0 {
-        std.sys.Stdio.eprintln("bloodfw: Blood Firewall gate closed the connection")
+        std.sys.Stdio.eprintln("bloodfw: BloodBox gate closed the connection")
         return 1
     }
     let resp = std.bytes.Bytes.with_capacity(256)
@@ -974,13 +974,13 @@ pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys
         }
         if head_end > 0 { break }
         if n >= 4096 {
-            std.sys.Stdio.eprintln("bloodfw: bad reply from Blood Firewall gate")
+            std.sys.Stdio.eprintln("bloodfw: bad reply from BloodBox gate")
             return 1
         }
         match read_some(sfd, mut resp) {
             .Moved(_) => continue,
             _ => {
-                std.sys.Stdio.eprintln("bloodfw: Blood Firewall gate closed the connection")
+                std.sys.Stdio.eprintln("bloodfw: BloodBox gate closed the connection")
                 return 1
             }
         }
@@ -994,15 +994,15 @@ pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys
         for k in 0..head_end { hdr_b.push_byte(rv[k]) }
         let hdr_s = hdr_b.to_str() ?? ""
         if hdr_s.contains("X-BloodFW-Reason: this-computer") {
-            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host for $app because $host is the computer this agent runs on, so SSH into it would give a shell outside the box.")
+            std.sys.Stdio.eprintln("bloodfw: BloodBox blocked SSH to $host for $app because $host is the computer this agent runs on, so SSH into it would give a shell outside the box.")
         } else if hdr_s.contains("X-BloodFW-Reason: self-check-failed") {
-            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host for $app because it could not check whether $host is the computer this agent runs on.")
+            std.sys.Stdio.eprintln("bloodfw: BloodBox blocked SSH to $host for $app because it could not check whether $host is the computer this agent runs on.")
         } else if hdr_s.contains("X-BloodFW-Reason: device-changed") {
-            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host (port $port) for $app because this device's address no longer matches the approved one (device-changed).")
+            std.sys.Stdio.eprintln("bloodfw: BloodBox blocked SSH to $host (port $port) for $app because this device's address no longer matches the approved one (device-changed).")
             std.sys.Stdio.eprintln("Run outside the box to check and update it: bloodfw devices, then bloodfw allow-device $app $host")
         } else {
-            std.sys.Stdio.eprintln("bloodfw: Blood Firewall blocked SSH to $host (port $port) for $app.")
-            std.sys.Stdio.eprintln("For Tailscale SSH, open Blood Firewall > Tailscale on the desktop, select the device and check access for $app.")
+            std.sys.Stdio.eprintln("bloodfw: BloodBox blocked SSH to $host (port $port) for $app.")
+            std.sys.Stdio.eprintln("For Tailscale SSH, open BloodBox > Tailscale on the desktop, select the device and check access for $app.")
             std.sys.Stdio.eprintln("Run outside the box:")
             std.sys.Stdio.eprintln("  - For a Tailscale device: bloodfw allow-device $app $host")
             std.sys.Stdio.eprintln("  - For another server: add 'ssh $app $host' to the rules file (or 'ssh $app $host <ip>' for a home network device)")
@@ -1010,7 +1010,7 @@ pub fn connect_helper(host: str, port_s: str) -> u8 needs { std.sys.Env, std.sys
         return 1
     }
     if !is_200 {
-        std.sys.Stdio.eprintln("bloodfw: Blood Firewall could not connect to $host:$port")
+        std.sys.Stdio.eprintln("bloodfw: BloodBox could not connect to $host:$port")
         return 1
     }
     resp.consume(head_end)

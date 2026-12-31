@@ -2,7 +2,7 @@
 /// A list of devices, and one page per device where agents are ticked and then saved with a button.
 namespace fwgui
 
-pub const SSH_WARNING: str = "This lets the agent run commands on that device with your login, and Blood Firewall cannot see inside SSH."
+pub const SSH_WARNING: str = "This lets the agent run commands on that device with your login, and BloodBox cannot see inside SSH."
 
 /// One row of the list: a device Tailscale lists, or one that only the rules file still names (`listed` false).
 pub struct Dev { pub key: str, pub d: fw.Device, pub listed: bool }
@@ -335,7 +335,7 @@ fn dev_row(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit, ix: u64, from: u64, end:
 }
 
 fn boxed_notice(mut v: ui.View<Msg>, p: Pal) {
-    notice(mut v, p, "boxed", .Warn, "Devices are chosen outside the box", "The box cannot check the desktop Tailscale service. Open Blood Firewall on your desktop and select Tailscale.")
+    notice(mut v, p, "boxed", .Warn, "Devices are chosen outside the box", "The box cannot check the desktop Tailscale service. Open BloodBox on your desktop and select Tailscale.")
 }
 
 fn devices_page(s: Gui, mut v: ui.View<Msg>, p: Pal, f: Fit) {

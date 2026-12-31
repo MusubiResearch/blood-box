@@ -237,7 +237,7 @@ def publish(server, repo, tag, sha):
                    "GitHub will generate the notes. The release will be visible to repository readers.")
         RETRY_AFTER[server.app] = time.monotonic() + 90
         answer = subprocess.run([ZENITY, "--question", "--no-markup", "--default-cancel",
-                                 "--title=Blood Box", "--ok-label=Publish", "--cancel-label=Cancel",
+                                 "--title=BloodBox", "--ok-label=Publish", "--cancel-label=Cancel",
                                  "--timeout=60", "--text=" + message], timeout=65,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if answer.returncode or not approved(server.app, repo):

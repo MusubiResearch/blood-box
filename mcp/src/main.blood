@@ -1,5 +1,5 @@
 /// bloodfw-mcp: a read-only MCP server (stdio, JSON-RPC 2.0, one message per line) so AI agents can see
-/// what Blood Firewall is doing. It has no tool that changes rules or modes: an agent must never loosen its own box.
+/// what BloodBox is doing. It has no tool that changes rules or modes: an agent must never loosen its own box.
 namespace fwmcp
 
 pub const NAME: str = "blood-firewall"
@@ -39,7 +39,7 @@ pub fn field(line: str, key: str) -> str {
 pub fn tools_json() -> str {
     let t = ""
     t.push("{\"tools\":[")
-    t.push("{\"name\":\"firewall_status\",\"description\":\"Blood Firewall overview: is the gate running, each app's mode (shield = internet works, telemetry blocked; strict = only allowed hosts; offline = nothing; off = no filtering), and allowed/blocked counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    t.push("{\"name\":\"firewall_status\",\"description\":\"BloodBox overview: is the gate running, each app's mode (shield = internet works, telemetry blocked; strict = only allowed hosts; offline = nothing; off = no filtering), and allowed/blocked counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
     t.push("{\"name\":\"recent_connections\",\"description\":\"Newest connections the gate saw, newest first: app, host, port, allowed or blocked, and why.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"Only this app (for example claude or codex).\"},\"limit\":{\"type\":\"integer\",\"description\":\"How many, 1 to 200. Default 20.\"}}}},")
     t.push("{\"name\":\"blocked_hosts\",\"description\":\"Every host the firewall blocked, with counts, per app.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\"}}}},")
     t.push("{\"name\":\"check_host\",\"description\":\"Would the firewall let this app reach this host? Read-only dry run. SSH names without a pinned address can be conditional until resolution.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"}},\"required\":[\"app\",\"host\"]}},")
@@ -51,7 +51,7 @@ pub fn tools_json() -> str {
 pub fn status_text(i: Inputs) -> str {
     let file_error = if !i.only.is_empty() { "" } else if i.rules.is_empty() { fw.RULES_MISSING } else { fw.rules_error(i.rules) }
     let p = fw.parse_rules(i.rules) ?? fw.Policy.empty()
-    let out = "Blood Firewall: gate ${if i.gate_up { "running" } else if i.alive { fw.GATE_SILENT } else { "NOT running (boxed apps cannot reach the internet)" }}\n"
+    let out = "BloodBox: gate ${if i.gate_up { "running" } else if i.alive { fw.GATE_SILENT } else { "NOT running (boxed apps cannot reach the internet)" }}\n"
     let problem = fw.rules_problem(file_error, i.gate_up || i.alive, i.error)
     out.push(if problem.is_empty() { "rules: OK\n" } else { "rules: $problem\n" })
     let seen = fw.Seeing { running: i.gate_up, file_ok: file_error.is_empty() }
@@ -129,9 +129,9 @@ pub fn check_text(i: Inputs, app: str, host: str, port: u64) -> str {
         } else if v == .Allow && fw.parse_ip(host).is_none() && !fw.has_pinned_rule(p, app, host, 22) {
             // Shield accepts public names before the gate knows the resolved address.
             word = "CONDITIONAL"
-            note = "No pinned SSH grant for this name. If it resolves to a Tailscale address, SSH is blocked. On the desktop open Blood Firewall > Tailscale, select the device and approve $app. This check does not determine device availability."
+            note = "No pinned SSH grant for this name. If it resolves to a Tailscale address, SSH is blocked. On the desktop open BloodBox > Tailscale, select the device and approve $app. This check does not determine device availability."
         } else if v == .Deny && !fw.is_denied(p, app, host) && !fw.has_pinned_rule(p, app, host, 22) {
-            note = "For a Tailscale device, check SSH access for $app in Blood Firewall > Tailscale on the desktop."
+            note = "For a Tailscale device, check SSH access for $app in BloodBox > Tailscale on the desktop."
         } else if v == .Allow {
             note = "check_host cannot tell whether $host is this computer; if it is, the firewall refuses it when it connects."
         }
@@ -164,7 +164,7 @@ pub fn handle(line: str, i: Inputs) -> Option<str> {
     if method == "initialize" {
         let params = msg.get("params") ?? std.json.Value.Null
         let pv = (params.get("protocolVersion") ?? std.json.Value.Null).as_str() ?? "2025-06-18"
-        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":${q(pv)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$NAME\",\"version\":\"$VERSION\"},\"instructions\":\"Read-only view of Blood Firewall. You can see what is allowed and blocked; you cannot change rules or modes. Ask the user to change them with bloodfw or the Blood Firewall window.\"}}")
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":${q(pv)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$NAME\",\"version\":\"$VERSION\"},\"instructions\":\"Read-only view of BloodBox. You can see what is allowed and blocked; you cannot change rules or modes. Ask the user to change them with bloodfw or the BloodBox window.\"}}")
     }
     if method == "ping" { return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}") }
     if method == "tools/list" { return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${tools_json()}}") }

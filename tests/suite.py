@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for Blood Firewall, in a sealed box.
+"""End-to-end tests for BloodBox, in a sealed box.
 
     tests/suite.py --bin DIR [core|gaps|all] [-k WORD] [--jobs N]
 
@@ -136,17 +136,18 @@ def sealed(argv):
             shutil.copy(work / "host.conf", ro_etc / "host.conf")
             etc_binds = ["--ro-bind", str(ro_etc), "/etc"]
         else:
-            # A nested box can have anonymous, unlinked account files.
+            # A nested box can have anonymous, unlinked system files.
             # Give bwrap ordinary files with identical contents to bind.
             shutil.copyfile("/etc/passwd", work / "passwd")
             shutil.copyfile("/etc/group", work / "group")
+            shutil.copyfile("/etc/ld.so.cache", work / "ld.so.cache")
             passwd_src = str(work / "passwd")
             if argv[-1] in ("test_allow_device_opens_ip_and_ssh_config_alias", "test_box_ssh_preserves_system_trust_and_revoked_keys"):
                 (work / "passwd").write_text("root:x:0:0::/root:/bin/sh\ntestuser:x:1000:1000::/w/t1/home:/bin/sh\n")
                 passwd_src = str(work / "passwd")
             hosts_bind = "--bind" if argv[-1] == "test_pinned_dns_lookup_bypasses_cache" else "--ro-bind"
             etc_binds = [
-                "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache", "--ro-bind", passwd_src, "/etc/passwd", "--ro-bind", str(work / "group"), "/etc/group",
+                "--ro-bind", str(work / "ld.so.cache"), "/etc/ld.so.cache", "--ro-bind", passwd_src, "/etc/passwd", "--ro-bind", str(work / "group"), "/etc/group",
                 hosts_bind, str(work / "hosts"), "/etc/hosts", "--ro-bind", str(work / "nsswitch"), "/etc/nsswitch.conf",
                 "--ro-bind", str(work / "host.conf"), "/etc/host.conf",
             ]
@@ -1295,8 +1296,8 @@ def test_box_ssh_scp_git_and_host_keys(T):
     r_no = e.cli("run", "claude", "/usr/bin/ssh", *ssh_opts, "otherbox.tail-test.ts.net", "echo", "NO")
     dt = time.time() - t0
     assert r_no.returncode != 0 and dt < 5.0, (r_no.returncode, dt, r_no.stderr)
-    assert "Blood Firewall > Tailscale" in r_no.stderr and "access for claude" in r_no.stderr, r_no.stderr
-    assert "Blood Firewall" in r_no.stderr and "bloodfw allow-device claude otherbox.tail-test.ts.net" in r_no.stderr, r_no.stderr
+    assert "BloodBox > Tailscale" in r_no.stderr and "access for claude" in r_no.stderr, r_no.stderr
+    assert "BloodBox" in r_no.stderr and "bloodfw allow-device claude otherbox.tail-test.ts.net" in r_no.stderr, r_no.stderr
 
 
 @test("core")
@@ -1583,7 +1584,7 @@ def test_ssh_refusal_messages_cover_all_causes(T):
     r_pub = e.cli("run", "claude", "/usr/bin/ssh", "-o", "BatchMode=yes", "gitpub.good.test", "echo", "NO")
     assert r_pub.returncode != 0, r_pub
     err = r_pub.stderr
-    assert "Blood Firewall" in err and "outside the box" in err.lower(), err
+    assert "BloodBox" in err and "outside the box" in err.lower(), err
     assert "bloodfw allow-device claude gitpub.good.test" in err, err
     assert "ssh claude gitpub.good.test" in err and "<ip>" in err.lower(), err
     # 2. Pinned device whose IP changed: tells the user the address no longer matches and to run outside the box.
