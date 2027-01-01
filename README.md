@@ -4,6 +4,8 @@
 
 # BloodBox
 
+**Archived December 31, 2026.** Development is paused. No updates or security fixes are planned while this repository is archived. The documentation below is kept for reference.
+
 **Control what your AI coding agents can access on Linux.**
 
 Run each agent in its own workspace. Choose which sites it can reach, which GitHub repositories it can use and which Tailscale devices it can connect to.
